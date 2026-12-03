@@ -63,6 +63,8 @@ export class HandwashingSequenceController {
   private isInitialResetState = true;
   private sequenceCompletedNotified = false;
   private stagePoseDirty = true;
+  private stageIntroHeld = false;
+  private prefersReducedMotion = false;
   private debugMetrics: Partial<DebugMetrics> = {};
   private stopDebugWatch: WatchStopHandle;
 
@@ -143,6 +145,7 @@ export class HandwashingSequenceController {
         {
           pumpStroke: this.config.dispenser.pumpStroke,
           pumpPressProgress: this.state.pumpPressProgress,
+          reducedMotion: this.prefersReducedMotion,
         },
       );
       this.handAnimator.applyPose(
@@ -173,6 +176,11 @@ export class HandwashingSequenceController {
     this.state.isPlaying = false;
   }
 
+  /** Keep the hands still during the current introduction, preserving the user's play/pause intent. */
+  setStageIntroHold(held: boolean): void {
+    this.stageIntroHeld = held;
+  }
+
   togglePlay(): void {
     if (this.state.isPlaying) {
       this.pause();
@@ -198,6 +206,17 @@ export class HandwashingSequenceController {
   }
 
   markPoseDirty(): void {
+    this.stagePoseDirty = true;
+  }
+
+  get reducedMotion(): boolean {
+    return this.prefersReducedMotion;
+  }
+
+  /** Keep the teaching gestures available while suppressing decorative motion. */
+  setReducedMotion(reduced: boolean): void {
+    if (this.prefersReducedMotion === reduced) return;
+    this.prefersReducedMotion = reduced;
     this.stagePoseDirty = true;
   }
 
@@ -276,7 +295,7 @@ export class HandwashingSequenceController {
    * faucet state, and restores both hands to their verified rest transforms.
    */
   reset(autoPlay = false): void {
-    this.state.isPlaying = false;
+    this.state.isPlaying = autoPlay;
     this.isInitialResetState = !autoPlay;
     this.sequenceCompletedNotified = false;
     this.state.resetToken += 1;
@@ -297,6 +316,7 @@ export class HandwashingSequenceController {
     const evaluation = evaluateStagePose("idle", 0, 0, {
       pumpStroke: this.config.dispenser.pumpStroke,
       pumpPressProgress: 0,
+      reducedMotion: this.prefersReducedMotion,
     });
     this.handAnimator.applyPose(
       evaluation,
@@ -306,7 +326,6 @@ export class HandwashingSequenceController {
       this.debug.enabled ? this.debugStages[this.state.stageId] : undefined,
     );
 
-    this.state.isPlaying = autoPlay;
     this.callbacks.onReset?.();
   }
 
@@ -326,12 +345,12 @@ export class HandwashingSequenceController {
     this.isInitialResetState = false;
     this.sequenceCompletedNotified = false;
     const previousStage = this.getCurrentStage();
-    this.enterStage(nextIndex, previousStage, true);
     if (autoPlay !== undefined) {
       this.state.isPlaying = autoPlay;
     } else if (wasInitialReset) {
       this.state.isPlaying = true;
     }
+    this.enterStage(nextIndex, previousStage, true);
   }
 
   nextStage(): void {
@@ -358,6 +377,7 @@ export class HandwashingSequenceController {
       this.callbacks.onStageExit?.(previousStage, nextStage);
     }
 
+    this.stageIntroHeld = false;
     this.state.stageIndex = nextIndex;
     this.state.stageId = nextStage.id;
     this.state.stageLabel = nextStage.label;
@@ -528,7 +548,29 @@ export class HandwashingSequenceController {
    * Advances the timeline and updates skeletal hand & finger poses inside the single render loop.
    */
   update(delta: number): void {
+    if (this.stageIntroHeld) return;
     const safeDelta = Number.isFinite(delta) ? Math.min(Math.max(delta, 0), 0.05) : 0;
+    if (!this.state.isPlaying || safeDelta <= 1 / 120) {
+      this.advanceStep(safeDelta);
+      return;
+    }
+
+    // Sample moving targets often enough that short hand transfers follow the
+    // same path at 30, 60 and high refresh rates. No accumulator: consume the
+    // exact frame interval, including its final residual, without quantizing
+    // the timeline or carrying hidden time into pause/seek. The 50ms visual
+    // clamp above bounds this to six substeps.
+    const steps = Math.ceil(safeDelta * 120);
+    let integrated = 0;
+    for (let step = 0; step < steps; step++) {
+      const stepDelta = step === steps - 1 ? safeDelta - integrated : 1 / 120;
+      this.advanceStep(stepDelta);
+      integrated += stepDelta;
+      if (!this.state.isPlaying || this.stageIntroHeld) break;
+    }
+  }
+
+  private advanceStep(safeDelta: number): void {
     const playbackRate = this.debug.enabled && Number.isFinite(this.debug.playbackRate)
       ? THREE.MathUtils.clamp(this.debug.playbackRate, 0.05, 2) : 1;
     let completedThisFrame = false;
@@ -552,6 +594,8 @@ export class HandwashingSequenceController {
           completedThisFrame = true;
           break;
         }
+        // An introduction starts at time zero, even when a frame straddles the boundary.
+        if (this.stageIntroHeld) return;
         this.state.stageElapsed = overflow;
         currentStage = this.getCurrentStage();
       }
@@ -579,6 +623,7 @@ export class HandwashingSequenceController {
       {
         pumpStroke: this.config.dispenser.pumpStroke,
         pumpPressProgress: this.state.pumpPressProgress,
+        reducedMotion: this.prefersReducedMotion,
       },
     );
     // Different hand/bone filters made the fast stroke lag behind its fingers.

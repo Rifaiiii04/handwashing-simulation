@@ -17,8 +17,8 @@ export function applyHandTwoToneColors(mesh: THREE.SkinnedMesh, isRight: boolean
   // Neo-Brutalist palette: natural, healthy skin tones with gentle contrast
   // Dorsal (punggung tangan & pergelangan): warm honey-sand tan tone (not dark brown)
   const dorsalColor = new THREE.Color('#D9A28A')
-  // Palmar (telapak tangan): warm natural peach-sand tone (distinctly lighter, soft & natural)
-  const palmarColor = new THREE.Color('#ECD2C0')
+  // Palmar (telapak tangan): muted warm peach, slightly lighter than the dorsal skin.
+  const palmarColor = new THREE.Color('#DEBBA5')
 
   const colors = new Float32Array(norm.count * 3)
   const tempColor = new THREE.Color()

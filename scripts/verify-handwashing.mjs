@@ -202,7 +202,18 @@ const visibleFingerTipLocalY = {
 };
 function apply(stage, p) {
   const duration = HANDWASHING_STAGES.find(s => s.id === stage).duration;
-  mapped.handAnimator.applyPose(evaluateStagePose(stage, p, p * duration, anchors), 0, 12, 13);
+  const evaluation = evaluateStagePose(stage, p, p * duration, anchors);
+  mapped.handAnimator.applyPose(evaluation, 0, 12, 13);
+  return evaluation;
+}
+function getPairRotation(evaluation) {
+  const r = evaluation.pairRotationDeg;
+  return new THREE.Quaternion().setFromEuler(new THREE.Euler(
+    (r?.[0] ?? 0) * Math.PI / 180,
+    (r?.[1] ?? 0) * Math.PI / 180,
+    (r?.[2] ?? 0) * Math.PI / 180,
+    'XYZ',
+  ));
 }
 function snapshot() {
   return [rig.right, rig.left].flatMap(hand => [
@@ -245,6 +256,29 @@ function finiteSegmentDistance(p1, q1, p2, q2, closest) {
 
 assert.equal(finiteSegmentDistance(new THREE.Vector3(), new THREE.Vector3(1, 0, 0), new THREE.Vector3(2, -1, 0), new THREE.Vector3(2, 1, 0)), 1, 'segments ending before a line crossing retain endpoint distance');
 assert.equal(finiteSegmentDistance(new THREE.Vector3(), new THREE.Vector3(1, 0, 0), new THREE.Vector3(0.5, -1, 0), new THREE.Vector3(0.5, 1, 0)), 0, 'intersecting finite segments have zero distance');
+
+// Independent wrist/finger flourishes previously drove the right middle
+// finger through the receiving pinky while washing. Preserve room between
+// these actual finger cores in both preparation and final rinsing. The rounded
+// cap is only an approximation; this does not assert whole-skin clearance.
+for (const stage of ['wetHands', 'rinseHands']) {
+  let minimum = Infinity;
+  const scale = new THREE.Vector3();
+  for (let sample = 0; sample <= 160; sample++) {
+    const start = stage === 'rinseHands' ? .22 : 0;
+    apply(stage, start + (1 - start) * sample / 160);
+    const middle = rig.right.fingers.middle.joints;
+    const pinky = rig.left.fingers.pinky.joints;
+    const distal = pinky[3].bone;
+    distal.getWorldScale(scale);
+    const capCenter = distal.localToWorld(new THREE.Vector3(0,
+      Math.max(0, visibleFingerTipLocalY.left[3] - .016 / Math.abs(scale.y)), 0));
+    const distance = finiteSegmentDistance(world(middle[2].bone), world(middle[3].bone), world(distal), capCenter);
+    minimum = Math.min(minimum, distance);
+  }
+  assert(minimum > .018, `${stage}: moving middle finger and receiving pinky cores stay separated`);
+  console.log(`MEASURE: ${stage}, middle/pinky core separation ${(minimum * 1000).toFixed(3)} scene mm across 161 poses.`);
+}
 for (const stage of HANDWASHING_STAGES) {
   for (let i = 0; i <= 40; i++) {
     apply(stage.id, i / 40);
@@ -274,9 +308,14 @@ for (const stage of HANDWASHING_STAGES) {
 // A wider grid samples overlapping finger surfaces too. Neither grid checks all
 // triangles, so passing this audit does not prove full mesh collision freedom.
 {
-  const normal = new THREE.Vector3(0.166595, 0.982572, 0.082449).normalize();
-  const tangentU = new THREE.Vector3(0, 0.083618, -0.996498).normalize();
-  const tangentV = new THREE.Vector3(0.986025, -0.166012, -0.013930).normalize();
+  const baseNormal = new THREE.Vector3(0.166595, 0.982572, 0.082449).normalize();
+  const baseTangentU = new THREE.Vector3(0, 0.083618, -0.996498).normalize();
+  const baseTangentV = new THREE.Vector3(0.986025, -0.166012, -0.013930).normalize();
+  const normal = baseNormal.clone();
+  const tangentU = baseTangentU.clone();
+  const tangentV = baseTangentV.clone();
+  const samplingRotation = new THREE.Quaternion();
+  const samplingEuler = new THREE.Euler();
   const direction = normal.clone().negate();
   const center = new THREE.Vector3();
   const origin = new THREE.Vector3();
@@ -287,7 +326,25 @@ for (const stage of HANDWASHING_STAGES) {
     rig[side].skinnedMeshes.map(source => ({ source, mesh: new THREE.Mesh(source.geometry.clone(), material) })),
   ]));
   const surfaces = Object.fromEntries(['right', 'left'].map(side => [side, baked[side].map(item => item.mesh)]));
-  function bakeCurrentSkin() {
+  function bakeCurrentSkin(evaluation) {
+    // Keep the same anatomical sample locations as the baseline: a shared
+    // rigid hand rotation also rotates the fitted contact plane and ray grid.
+    // verify-handwashing-motion proves that every skin vertex follows this
+    // same rigid transform. Sample counts and clearance limits stay unchanged.
+    // These patches are not a whole-mesh guarantee: a grazing overlap outside
+    // them was confirmed to be inherited by inverse-rotating its failing ray
+    // onto the original zero-sway pose and obtaining the same skin intervals.
+    const rotation = evaluation?.pairRotationDeg;
+    samplingRotation.setFromEuler(samplingEuler.set(
+      (rotation?.[0] ?? 0) * Math.PI / 180,
+      (rotation?.[1] ?? 0) * Math.PI / 180,
+      (rotation?.[2] ?? 0) * Math.PI / 180,
+      'XYZ',
+    ));
+    normal.copy(baseNormal).applyQuaternion(samplingRotation);
+    tangentU.copy(baseTangentU).applyQuaternion(samplingRotation);
+    tangentV.copy(baseTangentV).applyQuaternion(samplingRotation);
+    direction.copy(normal).negate();
     for (const side of ['right', 'left']) {
       for (const { source, mesh } of baked[side]) {
         const position = mesh.geometry.attributes.position;
@@ -348,8 +405,7 @@ for (const stage of HANDWASHING_STAGES) {
   let steepestFinger = null;
   for (let i = 0; i <= 96; i++) {
     const progress = 0.16 + (0.84 - 0.16) * i / 96;
-    apply('rubPalms', progress);
-    bakeCurrentSkin();
+    bakeCurrentSkin(apply('rubPalms', progress));
     // No-penetration alone permits visibly raised fingers. Check the complete
     // MCP→PIP→DIP→visible-tip chain against the shared palm contact plane, then
     // bound the normal separation between corresponding visible fingertips.
@@ -456,8 +512,7 @@ for (const stage of HANDWASHING_STAGES) {
     });
   }
   for (let sample = 0; sample <= 32; sample++) {
-    apply('interlaceFingers', .28 + .72 * sample / 32);
-    bakeCurrentSkin();
+    bakeCurrentSkin(apply('interlaceFingers', .28 + .72 * sample / 32));
     center.addVectors(rig.right.currentPalmWorld, rig.left.currentPalmWorld).multiplyScalar(.5);
     neighborSkinGaps().forEach((gap, i) => {
       sideContacts[i].min = Math.min(sideContacts[i].min, gap);
@@ -493,8 +548,7 @@ for (const stage of HANDWASHING_STAGES) {
   console.log(`MEASURE: step-three skin clearance ${(interlaceSkinMin * 1000).toFixed(3)} scene mm across ${interlaceSkinSamples} overlapping samples; central palm maximum gap ${(interlacePalmMax * 1000).toFixed(3)} scene mm.`);
   let entrySkinMin = Infinity, entrySamples = 0;
   for (let sample = 0; sample <= 20; sample++) {
-    apply('interlaceFingers', .28 * sample / 20);
-    bakeCurrentSkin();
+    bakeCurrentSkin(apply('interlaceFingers', .28 * sample / 20));
     center.addVectors(rig.right.currentPalmWorld, rig.left.currentPalmWorld).multiplyScalar(.5);
     for (let xi = 0; xi <= 30; xi++) for (let zi = 0; zi <= 26; zi++) {
       const gap = skinGap(-.30 + xi * .02, -.04 + zi * .02, true);
@@ -580,10 +634,14 @@ for (const [stage, boundaries] of [['dispenseSoap', [.28, .68, .94]], ['rubPalms
   }
 }
 
-apply('rubBacksOfHands', 0.3);
-assert(rig.right.currentPalmWorld.y - rig.left.currentPalmWorld.y > 0.12, 'right palm is above the left dorsum');
-apply('rubBacksOfHands', 0.75);
-assert(rig.left.currentPalmWorld.y - rig.right.currentPalmWorld.y > 0.12, 'left palm is above the right dorsum');
+for (const [progress, upper, lower] of [[.3, 'right', 'left'], [.75, 'left', 'right']]) {
+  const evaluation = apply('rubBacksOfHands', progress);
+  // The stroke follows a tilted surface tangent, so world Y also includes
+  // stroke travel. Measure layering along the fitted, moving surface normal.
+  const normal = new THREE.Vector3(0, .965926, .258819).normalize().applyQuaternion(getPairRotation(evaluation));
+  assert(rig[upper].currentPalmWorld.clone().sub(rig[lower].currentPalmWorld).dot(normal) > .12,
+    `${upper} palm is above the ${lower} dorsum along the contact normal`);
+}
 apply('rubBacksOfHands', 0.51);
 assert(Math.abs(rig.right.currentPalmWorld.x - rig.left.currentPalmWorld.x) > 0.5, 'hands disengage laterally while exchanging height');
 
@@ -648,9 +706,12 @@ assert(Math.abs(rig.right.currentPalmWorld.x - rig.left.currentPalmWorld.x) > 0.
     const strokeRange = { upper: [Infinity, -Infinity], lower: [Infinity, -Infinity] };
     for (let sample = 0; sample <= 100; sample++) {
       const progress = start + (end - start) * sample / 100;
-      apply('rubBacksOfHands', progress);
+      const evaluation = apply('rubBacksOfHands', progress);
+      const inversePairRotation = getPairRotation(evaluation).invert();
       const points = Object.fromEntries(['right', 'left'].map(side => [side,
-        fingerNames.map((_, fingerIndex) => capsulePoints(side, fingerIndex)),
+        // Compare fan widths and lanes in the authored contact frame. Removing
+        // the shared rotation preserves every finite-segment distance below.
+        fingerNames.map((_, fingerIndex) => capsulePoints(side, fingerIndex).map(point => point.applyQuaternion(inversePairRotation))),
       ]));
       const upperSide = start < .5 ? 'right' : 'left';
       const lowerSide = upperSide === 'right' ? 'left' : 'right';
@@ -751,7 +812,10 @@ assert(Math.abs(rig.right.currentPalmWorld.x - rig.left.currentPalmWorld.x) > 0.
   const travel = { right: [Infinity, -Infinity], left: [Infinity, -Infinity] };
   for (let sample = 0; sample <= 160; sample++) {
     const p = sample / 160;
-    apply('interlaceFingers', p);
+    const evaluation = apply('interlaceFingers', p);
+    const rotation = getPairRotation(evaluation);
+    const movingNormal = normal.clone().applyQuaternion(rotation);
+    const movingLateral = lateral.clone().applyQuaternion(rotation);
     const chains = Object.fromEntries(['right', 'left'].map(side => {
       const js = rig[side].fingers.thumb.joints;
       const tip = js[2].bone.localToWorld(new THREE.Vector3(0, side === 'right' ? .5528 : .47774, 0));
@@ -783,7 +847,7 @@ assert(Math.abs(rig.right.currentPalmWorld.x - rig.left.currentPalmWorld.x) > 0.
       maxMiddleBend = Math.max(maxMiddleBend, middleBend);
       assert(middleBend > 40 && middleBend < 80, 'every finger curves at its middle joint instead of remaining a flat fan');
       assert(endBend > 15 && endBend < 40, 'fingertips retain a loose curve instead of closing into a fist');
-      const heights = chain.map(v => v.clone().sub(rig.contactWorldCenter).dot(normal));
+      const heights = chain.map(v => v.clone().sub(rig.contactWorldCenter).dot(movingNormal));
       const depth = heights[3] * (side === 'right' ? -1 : 1);
       minTipDepth = Math.min(minTipDepth, depth);
       assert(depth > .05, 'all eight fingers pass through the opposing gaps with a loose fingertip curve');
@@ -793,7 +857,7 @@ assert(Math.abs(rig.right.currentPalmWorld.x - rig.left.currentPalmWorld.x) > 0.
         break;
       }
       assert(crossing, 'every finger actually crosses the shared palm plane');
-      crossings.push({ side, x: crossing.dot(lateral) });
+      crossings.push({ side, x: crossing.dot(movingLateral) });
     }
     crossings.sort((a, b) => a.x - b.x);
     for (let i = 1; i < crossings.length; i++) {
@@ -844,9 +908,14 @@ const targetPose = evaluateStagePose('rubPalms', 0.16, 1.6, anchors);
 mapped.handAnimator.applyPose(startPose, 0, 12, 13);
 const pivots = [rig.right, rig.left].map(h => h.armature.localToWorld(h.palmLocalPivot.clone()));
 mapped.handAnimator.applyPose(targetPose, 1 / 30, 12, 13);
+const targetPalms = ['right', 'left'].map(side =>
+  rig[side].palmWorldRest.clone().add(new THREE.Vector3(...targetPose[side].palmOffset)));
+const pairMidpoint = targetPalms[0].clone().add(targetPalms[1]).multiplyScalar(.5);
+const pairRotation = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+  ...(targetPose.pairRotationDeg ?? [0, 0, 0]).map(THREE.MathUtils.degToRad), 'XYZ'));
 for (const [i, side] of ['right', 'left'].entries()) {
   const hand = rig[side];
-  const target = hand.palmWorldRest.clone().add(new THREE.Vector3(...targetPose[side].palmOffset));
+  const target = targetPalms[i].sub(pairMidpoint).applyQuaternion(pairRotation).add(pairMidpoint);
   const expected = pivots[i].lerp(target, 1 - Math.exp(-12 / 30));
   const actual = hand.armature.localToWorld(hand.palmLocalPivot.clone());
   assert(actual.distanceTo(expected) < 1e-7, 'damped palm pivot follows its intended path');
@@ -857,12 +926,21 @@ console.log('PASS: actual GLB rig, anatomical palm locator, finite transforms, c
 // This tolerates the small integration difference of discrete target sampling,
 // while catching frame-count based motion and large low-frame-rate drift.
 const trajectories = [];
+// Cover each stage and every boundary even when demonstration durations change.
+// Absolute timestamps from the old sequence missed late-stage transitions and
+// repeatedly sampled the completed rest pose after the shorter demo ended.
+const trajectoryTimes = [];
+let stageStart = 0;
+for (const stage of HANDWASHING_STAGES) {
+  for (const fraction of [.1, .2, .45, .75, .95, 1]) trajectoryTimes.push(stageStart + stage.duration * fraction);
+  stageStart += stage.duration;
+}
 for (const fps of [30, 60, 144]) {
   const controller = await loadedController();
   controller.play();
   const samples = [];
   let elapsed = 0;
-  for (const seconds of [1, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35.5, 37, 39, 42, 45, 46.6, 49, 52, 56, 59, 62, 66, 70, 73, 76, 80, 84, 86.6]) {
+  for (const seconds of trajectoryTimes) {
     advance(controller, seconds - elapsed, fps);
     elapsed = seconds;
     const pair = controller.getRig();
@@ -1034,7 +1112,10 @@ for (const [i, id] of lateStages.entries()) {
   assert.equal(c.state.faucetActive, false);
   assert.equal(c.state.pumpPressProgress, 0);
   assert.equal(c.state.soapBlobVisible, false);
-  for (const p of id === 'rubBacksOfFingers' ? [0, .12, .26, .46, .66, 1] : [0, .16, .43, .61, 1]) {
+  const boundaries = id === 'rubBacksOfFingers'
+    ? [0, .055, .16, .26, .48, .48 + .28 * .36, .48 + .28 * .64, .76, 1]
+    : [0, .17 * .28, .17 * .72, .17, .43, .43 + .16 * .28, .43 + .16 * .72, .59, 1];
+  for (const p of boundaries) {
     apply(id, Math.max(0, p - 1e-6)); const before = snapshot();
     apply(id, Math.min(1, p + 1e-6));
     assert(maxDistance(before, snapshot()) < .0002, `${id}: continuous substage at ${p}`);

@@ -23,6 +23,8 @@ const scratchRadialVec = new THREE.Vector3();
 const scratchMetacarpalWorld = new THREE.Vector3();
 const scratchCurrentPivot = new THREE.Vector3();
 const scratchJointPosition = new THREE.Vector3();
+const scratchPairRotation = new THREE.Quaternion();
+const scratchPairCenter = new THREE.Vector3();
 
 function belongsToScene(object: THREE.Object3D, scene: THREE.Object3D): boolean {
   let ancestor: THREE.Object3D | null = object;
@@ -125,6 +127,26 @@ export class HandAnimationController {
     const poseAlpha = clampedDelta > 0 ? 1 - Math.exp(-poseLambda * clampedDelta) : 1;
     const boneAlpha = clampedDelta > 0 ? 1 - Math.exp(-boneLambda * clampedDelta) : 1;
 
+    // Contact follow-through rotates the complete pair around its shared palm
+    // midpoint. Applying the same rigid transform to both hands preserves the
+    // fitted finger contact instead of moving each wrist independently.
+    const pairRotation = evaluation.pairRotationDeg;
+    scratchEuler.set(
+      (pairRotation?.[0] ?? 0) * DEG2RAD,
+      (pairRotation?.[1] ?? 0) * DEG2RAD,
+      (pairRotation?.[2] ?? 0) * DEG2RAD,
+      "XYZ",
+    );
+    scratchPairRotation.setFromEuler(scratchEuler);
+    scratchPairCenter.copy(this.rig.right.palmWorldRest).add(this.rig.left.palmWorldRest);
+    for (let axis = 0; axis < 3; axis++) {
+      scratchPairCenter.setComponent(axis, (
+        scratchPairCenter.getComponent(axis)
+        + evaluation.right.palmOffset[axis]!
+        + evaluation.left.palmOffset[axis]!
+      ) * 0.5);
+    }
+
     this.applySingleHandPose(this.rig.right, evaluation.right, poseAlpha, boneAlpha, debug?.right);
     this.applySingleHandPose(this.rig.left, evaluation.left, poseAlpha, boneAlpha, debug?.left);
 
@@ -190,13 +212,17 @@ export class HandAnimationController {
     );
     scratchDeltaQuat.setFromEuler(scratchEuler);
     scratchTargetQuat.multiplyQuaternions(scratchDeltaQuat, hand.restQuaternion);
+    // Imported rest quaternions have small float errors. SLERP requires unit
+    // inputs; otherwise its large/small-angle branches give different endpoints.
+    scratchTargetQuat.premultiply(scratchPairRotation).normalize();
     hand.targetQuaternion.copy(scratchTargetQuat);
 
     // 2. Pivot-compensated armature translation so rotating around the palm center
     // keeps the palm pinned at `palmWorldRest + palmOffset`
     scratchTargetPalm
       .copy(hand.palmWorldRest)
-      .add(scratchPivotOffset.set(target.palmOffset[0], target.palmOffset[1], target.palmOffset[2]));
+      .add(scratchPivotOffset.set(target.palmOffset[0], target.palmOffset[1], target.palmOffset[2]))
+      .sub(scratchPairCenter).applyQuaternion(scratchPairRotation).add(scratchPairCenter);
     if (debug) {
       scratchTargetPalm.x += debug.position[0];
       scratchTargetPalm.y += debug.position[1];
@@ -230,7 +256,7 @@ export class HandAnimationController {
     hand.wristJoint.targetQuaternion.multiplyQuaternions(
       hand.wristJoint.restQuaternion,
       scratchDeltaQuat,
-    );
+    ).normalize();
     this.applyJointOffsets(hand.wristJoint, undefined, debug?.bones[hand.wristJoint.name], boneAlpha);
     hand.wristJoint.bone.quaternion.slerp(hand.wristJoint.targetQuaternion, boneAlpha);
 
@@ -286,7 +312,7 @@ export class HandAnimationController {
 
         scratchEuler.set(curlRad, twistRad, spreadRad, "XYZ");
         scratchDeltaQuat.setFromEuler(scratchEuler);
-        joint.targetQuaternion.multiplyQuaternions(joint.restQuaternion, scratchDeltaQuat);
+        joint.targetQuaternion.multiplyQuaternions(joint.restQuaternion, scratchDeltaQuat).normalize();
         this.applyJointOffsets(joint, fingerTarget.jointPositions?.[i], debug?.bones[joint.name], boneAlpha);
         joint.bone.quaternion.slerp(joint.targetQuaternion, boneAlpha);
       }
@@ -314,7 +340,7 @@ export class HandAnimationController {
     if (!override) return;
     scratchEuler.set(override.rotation[0] * DEG2RAD, override.rotation[1] * DEG2RAD, override.rotation[2] * DEG2RAD, "XYZ");
     scratchDeltaQuat.setFromEuler(scratchEuler);
-    joint.targetQuaternion.multiply(scratchDeltaQuat);
+    joint.targetQuaternion.multiply(scratchDeltaQuat).normalize();
   }
 
   dispose(): void {

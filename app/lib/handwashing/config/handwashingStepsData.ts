@@ -32,7 +32,7 @@ export const HANDWASHING_SECTIONS: readonly HandwashingStepSection[] = [
     startStageId: 'moveHandsToFaucet',
     enabled: true,
     whoStepNumber: 1,
-    estimatedDuration: '5–7 detik',
+    estimatedDuration: '4–5 detik',
     movementPoints: [
       'Dekatkan kedua tangan ke bawah keran.',
       'Buka telapak tangan agar air mengalir merata.',
@@ -51,7 +51,7 @@ export const HANDWASHING_SECTIONS: readonly HandwashingStepSection[] = [
     startStageId: 'dispenseSoap',
     enabled: true,
     whoStepNumber: 1,
-    estimatedDuration: '16 detik',
+    estimatedDuration: '11–12 detik',
     movementPoints: [
       'Tekan pompa sabun dan tampung di telapak tangan.',
       'Tangkupkan kedua telapak tangan.',

@@ -295,6 +295,9 @@ function palmStreamWeight(palm: THREE.Vector3, normal: THREE.Vector3): number {
 
 const { onBeforeRender } = useLoop();
 onBeforeRender(({ delta }) => {
+  // Preserve the timeline while the tab is hidden; on return the existing
+  // visual delta clamp prevents a long background interval becoming a jump.
+  if (typeof document !== "undefined" && document.hidden) return;
   if (!frame.ready) initSceneReferences();
   if (!sequenceController.getRig() && scene.value) {
     sequenceController.bindScene(scene.value);

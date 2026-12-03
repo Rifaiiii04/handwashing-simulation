@@ -450,7 +450,10 @@ for (const [id, kind] of [['rubBacksOfFingers', 'backs'], ['rubThumbs', 'grip'],
   for (const active of sides) {
     const receiving = active === 'right' ? 'left' : 'right';
     const samples = kind === 'grip'
-      ? Array.from({ length: 17 }, (_, i) => active === 'right' ? .16 + .27 * i / 16 : .61 + .39 * i / 16)
+      // The right grip seats at .17 and finishes its pressure ramp at .196.
+      // Anatomical contact assertions inspect the established grip, not the
+      // still-opening transfer from the preceding knuckle technique.
+      ? Array.from({ length: 17 }, (_, i) => active === 'right' ? .20 + .23 * i / 16 : .61 + .39 * i / 16)
       : active === 'right' ? kind === 'backs' ? [.29, .34, .39, .44] : [.19, .26, .33, .40]
         : kind === 'backs' ? [.78, .85, .90, .98] : [.68, .78, .88, .98];
     for (const progress of samples) {
@@ -491,14 +494,14 @@ for (const fps of [30, 60, 144]) {
       animator.applyPose(evaluateStagePose('rubThumbs', progress, elapsed, { pumpStroke: 0, pumpPressProgress: 0 }),
         1 / fps, contactLambda, contactLambda);
       const middleTip = rig.right.fingers.middle.joints[3].bone.quaternion.clone().normalize();
-      if (progress >= .18 && progress <= .43) {
+      if (progress >= .20 && progress <= .43) {
         checkMiddleDistalHinge();
         if (previousMiddleTip) maximumMiddleTipStep = Math.max(maximumMiddleTipStep, previousMiddleTip.angleTo(middleTip) / rad);
       }
       if (progress >= .63) for (const name of ['middle', 'ring']) checkFingerHingeFrame('left', name, [2, 3], 5);
       previousMiddleTip = middleTip;
       if (frame % Math.round(fps / 4)) continue;
-      const active = progress >= .18 && progress <= .43 ? 'right' : progress >= .63 ? 'left' : null;
+      const active = progress >= .20 && progress <= .43 ? 'right' : progress >= .63 ? 'left' : null;
       if (active) {
         checkGrippingThumbClearance(active);
         checkMiddleTipOnThumb(active, active === 'right' ? 'left' : 'right');

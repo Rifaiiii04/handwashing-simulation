@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { HandwashingSequenceController } from '~/lib/handwashing/controllers/HandwashingSequenceController'
+import { HandwashingSequenceController, type HandwashingControllerCallbacks } from '~/lib/handwashing/controllers/HandwashingSequenceController'
 import HandwashingScene from '~/components/handwashing/scene/HandwashingScene.vue'
 import HandwashingLoading from '~/components/handwashing/ui/HandwashingLoading.vue'
 import HandwashingTopbar from '~/components/handwashing/ui/HandwashingTopbar.vue'
@@ -12,7 +12,20 @@ useHead({
   link: [{ rel: 'icon', type: 'image/png', href: '/logo.png' }],
 })
 
-const controller = new HandwashingSequenceController()
+const callbacks: HandwashingControllerCallbacks = {}
+const controller = new HandwashingSequenceController({}, callbacks)
+const { voiceEnabled, voiceMessage, toggleVoice, onStageEnter } =
+  useHandwashingNarration(controller, useRuntimeConfig().app.baseURL)
+callbacks.onStageEnter = onStageEnter
+
+// Recreate the live rig/controller after procedural animation edits in dev.
+// Existing Three.js class instances cannot be patched by a Vue template update.
+if (import.meta.hot) {
+  import.meta.hot.accept('~/lib/handwashing/controllers/HandwashingSequenceController', () => {
+    window.location.reload()
+  })
+}
+
 const { model, isLoading } = useHandwashingModel(controller)
 const { sections, activeSectionId, currentSection, selectSection, previous, next, reset, togglePlay } =
   useHandwashingSteps(controller)
@@ -46,6 +59,9 @@ const isTipsOpen = ref(false)
         :sections="sections"
         :current-section="currentSection"
         :active-section-id="activeSectionId"
+        :voice-enabled="voiceEnabled"
+        :voice-message="voiceMessage"
+        @toggle-voice="toggleVoice(currentSection.startStageIndex)"
         @select-section="selectSection"
         @previous="previous"
         @next="next"

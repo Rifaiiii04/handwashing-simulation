@@ -8,6 +8,8 @@ const props = defineProps<{
   sections: readonly HandwashingStepSection[];
   currentSection: HandwashingStepSection;
   activeSectionId: string;
+  voiceEnabled: boolean;
+  voiceMessage: string;
 }>();
 
 const emit = defineEmits<{
@@ -15,6 +17,7 @@ const emit = defineEmits<{
   (e: "previous"): void;
   (e: "next"): void;
   (e: "togglePlay"): void;
+  (e: "toggleVoice"): void;
 }>();
 
 const state = props.controller.state;
@@ -69,26 +72,58 @@ const progressPercent = computed(() => {
         />
       </div>
 
-      <div class="space-y-3 p-3 sm:p-4">
-        <!-- Current step + play -->
-        <div class="flex items-center gap-3">
+      <div class="p-3 sm:p-4">
+        <div class="flex items-center justify-between gap-2">
+          <p class="min-w-0 text-xs font-semibold text-[#00746b]">
+            {{ stepLabel }}
+            <span class="inline-block font-medium text-slate-600">
+              · {{ currentSection.estimatedDuration }}
+            </span>
+          </p>
+          <button
+            type="button"
+            class="voice-btn inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs font-semibold sm:text-sm"
+            :class="voiceEnabled
+              ? 'border-[#11665f] bg-[#11665f] text-white hover:bg-teal-800'
+              : 'border-slate-300 bg-white text-slate-700 hover:bg-teal-50'"
+            aria-label="Panduan suara"
+            :aria-describedby="voiceEnabled ? 'voice-narrator-kind' : undefined"
+            :aria-pressed="voiceEnabled"
+            @click="emit('toggleVoice')"
+          >
+            <svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" stroke-width="1.9" stroke-linecap="round"
+              stroke-linejoin="round" aria-hidden="true">
+              <path d="m11 5-6 4H2v6h3l6 4z" />
+              <path v-if="voiceEnabled" d="M15 9a4.5 4.5 0 0 1 0 6m3-9a8.5 8.5 0 0 1 0 12" />
+              <path v-else d="m16 9 6 6m0-6-6 6" />
+            </svg>
+            <span class="flex flex-col items-start leading-tight">
+              Panduan suara
+              <span v-if="voiceEnabled" id="voice-narrator-kind" class="text-xs font-medium sm:text-sm">
+                Narasi AI
+              </span>
+            </span>
+          </button>
+        </div>
+
+        <!-- Current instruction or spoken cue + play -->
+        <div class="mt-1 flex items-center gap-3">
           <div class="min-w-0 flex-1">
-            <p class="text-xs font-semibold text-[#00877d]">
-              {{ stepLabel }}
-              <span class="font-medium text-slate-400">
-                · {{ currentSection.estimatedDuration }}</span
-              >
-            </p>
             <h2
               class="mt-0.5 truncate text-base font-bold leading-snug text-slate-900 sm:text-lg"
             >
               {{ currentSection.subLabel }}
             </h2>
             <p
-              class="mt-0.5 line-clamp-2 text-xs leading-snug text-slate-600 sm:text-sm"
+              class="mt-0.5 leading-snug"
+              :class="voiceMessage
+                ? 'text-sm font-medium text-[#1e293b] sm:text-base'
+                : 'line-clamp-2 text-xs text-slate-600 sm:text-sm'"
             >
-              {{ currentSection.summary }}
+              {{ voiceMessage || currentSection.summary }}
             </p>
+            <span role="status" class="sr-only">{{ !voiceEnabled ? voiceMessage : '' }}</span>
           </div>
 
           <button
@@ -124,7 +159,7 @@ const progressPercent = computed(() => {
         </div>
 
         <!-- Step navigation -->
-        <div class="flex items-center gap-1.5 sm:gap-2">
+        <div class="mt-3 flex items-center gap-1.5 sm:gap-2">
           <button
             type="button"
             class="nav-btn"
@@ -235,6 +270,7 @@ const progressPercent = computed(() => {
   transform: scale(0.94);
 }
 .play-btn:focus-visible,
+.voice-btn:focus-visible,
 .nav-btn:focus-visible,
 .step-btn:focus-visible {
   outline: 2px solid #00a99d;

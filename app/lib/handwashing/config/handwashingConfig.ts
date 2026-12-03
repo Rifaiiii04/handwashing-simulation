@@ -94,7 +94,7 @@ export const HANDWASHING_STAGES: readonly HandwashingStageConfig[] = [
     description:
       "Kedua tangan bergerak ke bawah keran. Begitu tangan berada tepat di bawah keran, air mulai mengalir.",
     whoStep: 1,
-    duration: 2.8,
+    duration: 1.3,
     blendDuration: 0.45,
     faucetActive: false,
     foamStart: 0,
@@ -111,7 +111,7 @@ export const HANDWASHING_STAGES: readonly HandwashingStageConfig[] = [
     description:
       "Telapak kiri menengadah menampung kucuran air dan kedua tangan membasuh permukaan kulit hingga basah merata.",
     whoStep: 1,
-    duration: 5.0,
+    duration: 3.2,
     blendDuration: 0.4,
     faucetActive: true,
     foamStart: 0,
@@ -128,7 +128,7 @@ export const HANDWASHING_STAGES: readonly HandwashingStageConfig[] = [
     description:
       "Tangan kanan menekan pompa dispenser. Telapak kiri menampung sabun, lalu kedua tangan mendekat untuk menggosok telapak.",
     whoStep: 1,
-    duration: 4.0,
+    duration: 3.4,
     blendDuration: 0.4,
     faucetActive: false,
     foamStart: 0,
@@ -145,7 +145,7 @@ export const HANDWASHING_STAGES: readonly HandwashingStageConfig[] = [
     description:
       "Gosok sabun pada kedua telapak dengan gerakan memutar yang cepat dan lembut.",
     whoStep: 1,
-    duration: 12.0,
+    duration: 8.0,
     blendDuration: 0.45,
     faucetActive: false,
     foamStart: .18,
@@ -162,7 +162,7 @@ export const HANDWASHING_STAGES: readonly HandwashingStageConfig[] = [
     description:
       "Telapak kanan menggosok punggung tangan kiri dengan jari saling menyela, kemudian berganti sisi.",
     whoStep: 2,
-    duration: 9.5,
+    duration: 8.2,
     blendDuration: 0.5,
     faucetActive: false,
     foamStart: .95,
@@ -179,7 +179,7 @@ export const HANDWASHING_STAGES: readonly HandwashingStageConfig[] = [
     description:
       "Rapatkan sisi jari yang saling menyela, lalu gosok maju–mundur. Bagian tengah telapak boleh berjarak.",
     whoStep: 3,
-    duration: 8.5,
+    duration: 7.2,
     blendDuration: .5,
     faucetActive: false,
     foamStart: .95,
@@ -195,7 +195,7 @@ export const HANDWASHING_STAGES: readonly HandwashingStageConfig[] = [
     shortLabel: "4. Ujung Jari",
     description: "Kaitkan jari kedua tangan, tekuk ujungnya ke telapak yang berlawanan, lalu gosok bergantian dengan gerakan pendek.",
     whoStep: 4,
-    duration: 8.0,
+    duration: 7.2,
     blendDuration: .5,
     faucetActive: false,
     foamStart: .95,
@@ -211,7 +211,7 @@ export const HANDWASHING_STAGES: readonly HandwashingStageConfig[] = [
     shortLabel: "5. Ibu Jari",
     description: "Genggam ibu jari dengan tangan yang berlawanan dan gosok dengan putaran terkontrol. Lepaskan genggaman, lalu lakukan pada ibu jari lainnya.",
     whoStep: 5,
-    duration: 9.0,
+    duration: 8.0,
     blendDuration: .5,
     faucetActive: false,
     foamStart: .95,
@@ -227,7 +227,7 @@ export const HANDWASHING_STAGES: readonly HandwashingStageConfig[] = [
     shortLabel: "6. Ujung Jari",
     description: "Kuncupkan jari dan gosok ujung jari serta kuku dengan lingkaran kecil pada telapak yang berlawanan. Lepaskan, lalu berganti tangan.",
     whoStep: 6,
-    duration: 9.0,
+    duration: 8.0,
     blendDuration: .5,
     faucetActive: false,
     foamStart: .95,
@@ -244,7 +244,7 @@ export const HANDWASHING_STAGES: readonly HandwashingStageConfig[] = [
     description:
       "Bilas kedua tangan di bawah air mengalir sampai seluruh lather dan sisa sabun hilang.",
     whoStep: 6,
-    duration: 5.0,
+    duration: 4.6,
     blendDuration: 0.4,
     faucetActive: true,
     foamStart: .95,
@@ -259,8 +259,8 @@ export const HANDWASHING_STAGES: readonly HandwashingStageConfig[] = [
     label: "Selesai Â· Kembali ke Posisi Awal",
     shortLabel: "Selesai",
     description:
-      "Setelah dibilas, kedua tangan kembali perlahan ke posisi awal.",
-    duration: 2.8,
+      "Setelah dibilas, kedua tangan kembali dengan gerakan lembut ke posisi awal.",
+    duration: 1.8,
     blendDuration: 0.45,
     faucetActive: false,
     foamStart: 0,
@@ -308,9 +308,11 @@ export const DEFAULT_SOAP_DISPENSER_CONFIG: SoapDispenserConfig = {
 export const DEFAULT_HANDWASHING_CONFIG: HandwashingSystemConfig = {
   stages: HANDWASHING_STAGES,
   dispenser: DEFAULT_SOAP_DISPENSER_CONFIG,
-  poseDampingLambda: 11.5,
-  boneDampingLambda: 13.0,
-  contactDampingLambda: 28,
+  // Follow the authored easing promptly; a second slow filter made reaches
+  // float and shaved visible travel off each short rubbing stroke.
+  poseDampingLambda: 18,
+  boneDampingLambda: 20,
+  contactDampingLambda: 40,
   foamDampingLambda: 6.5,
   autoLoopDemo: false,
   enableRigDiagnostics: false,

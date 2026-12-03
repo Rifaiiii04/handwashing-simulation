@@ -4,9 +4,10 @@ import type { FingerName } from "../rig/handRigMapping";
 import { INTERLACE_CONTACT_FRAMES, INTERLACE_ENTRY_POSE } from "./interlaceCalibration";
 import { HAND_CONTACT_CLIPS, THUMB_CONTACT_AXES as FITTED_THUMB_AXES, type ContactTechnique, type ContactSide, type ContactHandFrame } from "./handwashingContactCalibration";
 import type { FingerArticulationTarget, HandPoseTarget, StagePoseEvaluation, HandPoseSceneAnchors } from "./poseTypes";
-import { smoothRoleBlend, smooth01, scrubPhase } from "./poseMotion";
+import { smooth01, scrubPhase, travel01 as freeHandTravel } from "./poseMotion";
 import { blendOrientation, jointValue, lerpVec3Tuple, lerpFingerTargets } from "./poseBlending";
 import { rubPalmsLiveTuning } from "./rubPalmsTuning";
+import { sampleContactRotation } from "./contactRotationInterpolation";
 
 // Public API re-exports (kept here so existing imports of this module keep working).
 export * from "./poseTypes";
@@ -64,33 +65,43 @@ function buildFingerSet(
 
 const MOVING_FINGERS = ["index", "middle", "ring", "pinky"] as const;
 const HAND_SIDES = ["right", "left"] as const;
-const BACK_NORMAL = [0, .965926, .258819] as const;
 
-/** Shared arm follow-through preserves the relative hand/finger contact. */
-function followContact(pose: StagePoseEvaluation, progress: number, weight: number,
-  normal: readonly [number, number, number] = PALM_SEP_AXIS): StagePoseEvaluation {
-  const lift = .004 * Math.sin(progress * Math.PI * 2) * weight;
-  const sway = .002 * Math.sin(progress * Math.PI * 4) * weight;
-  for (const side of HAND_SIDES) {
-    const offset = pose[side].palmOffset;
-    offset[0] += normal[0] * lift + sway;
-    offset[1] += normal[1] * lift;
-    offset[2] += normal[2] * lift;
-  }
+/** Rotate both forearms together; independent wrist noise would break skin contact. */
+function followContact(pose: StagePoseEvaluation, progress: number, weight: number, strokePhase = progress * Math.PI * 4): StagePoseEvaluation {
+  const phase = progress * Math.PI * 4;
+  // A broad forearm arc carries the hands; a smaller, delayed roll follows
+  // each rubbing stroke. Both hands share it so the fitted skin stays seated.
+  pose.pairRotationDeg = [
+    (3.8 * Math.sin(phase - .35) + .75 * Math.sin(strokePhase - .45)) * weight,
+    (2.6 * Math.sin(phase * .75) + .55 * Math.sin(strokePhase - .7)) * weight,
+    (4.2 * Math.sin(phase + .5) + 1.05 * Math.sin(strokePhase - .25)) * weight,
+  ];
   return pose;
 }
 
 /** Gentle sequential flexion when fingers are free of the opposing hand/pump. */
 function freeFingerFollow(pose: StagePoseEvaluation, phase: number, weight: number, amplitude: number): void {
-  if (weight <= 0) return;
+  if (weight <= 0 || amplitude <= 0) return;
   for (const side of HAND_SIDES) {
     const hand = pose[side];
     const lag = side === "left" ? .65 : 0;
-    hand.wristEulerDeg[0] += .7 * Math.sin(phase - lag - .4) * weight;
+    hand.wristEulerDeg[0] += 1.8 * Math.sin(phase - lag - .4) * weight;
+    hand.wristEulerDeg[1] += .8 * Math.sin(phase - lag - .7) * weight;
+    hand.wristEulerDeg[2] += (side === "right" ? 1 : -1) * 1.2 * Math.sin(phase - lag) * weight;
     for (let i = 0; i < MOVING_FINGERS.length; i++) {
       const finger = hand.fingers[MOVING_FINGERS[i]!];
       const ripple = Math.sin(phase - lag - i * .55) * weight * amplitude;
-      if (finger.jointCurls) {
+      if (amplitude > 1) {
+        // Let the bend travel from knuckle to fingertip rather than moving
+        // every phalanx in a fixed ratio like a mechanical claw.
+        const wave = phase - lag - i * .55;
+        finger.jointCurls = [
+          jointValue(finger, MOVING_FINGERS[i]!, 0, "curl"),
+          jointValue(finger, MOVING_FINGERS[i]!, 1, "curl") + Math.sin(wave) * weight * amplitude * .3,
+          jointValue(finger, MOVING_FINGERS[i]!, 2, "curl") + Math.sin(wave - .24) * weight * amplitude * .65,
+          jointValue(finger, MOVING_FINGERS[i]!, 3, "curl") + Math.sin(wave - .46) * weight * amplitude * .4,
+        ];
+      } else if (finger.jointCurls) {
         const j = finger.jointCurls;
         finger.jointCurls = [j[0]!, j[1]! + ripple * .3, j[2]! + ripple * .65, j[3]! + ripple * .4];
       } else {
@@ -98,7 +109,17 @@ function freeFingerFollow(pose: StagePoseEvaluation, phase: number, weight: numb
       }
     }
     const thumb = hand.fingers.thumb;
-    if (!thumb.jointCurls) thumb.curl += .3 * amplitude * Math.sin(phase - lag + .5) * weight;
+    if (amplitude > 1) {
+      thumb.jointCurls = [
+        jointValue(thumb, "thumb", 0, "curl") + .18 * amplitude * Math.sin(phase - lag + .5) * weight,
+        jointValue(thumb, "thumb", 1, "curl") + .30 * amplitude * Math.sin(phase - lag + .2) * weight,
+        jointValue(thumb, "thumb", 2, "curl") + .22 * amplitude * Math.sin(phase - lag - .1) * weight,
+      ];
+      if (!thumb.jointSpreads) thumb.spread += .25 * amplitude * Math.sin(phase - lag) * weight;
+    } else if (!thumb.jointCurls) {
+      thumb.curl += .45 * amplitude * Math.sin(phase - lag + .5) * weight;
+      thumb.spread += .25 * amplitude * Math.sin(phase - lag) * weight;
+    }
   }
 }
 
@@ -135,15 +156,17 @@ function evaluatePalmContactOrbit(
   theta: number,
   orbitWeight: number,
   spreadBoost = 1.0,
+  secondaryMotion = true,
 ): {
   right: HandPoseTarget;
   left: HandPoseTarget;
 } {
   const c = Math.cos(theta);
   const s = Math.sin(theta);
+  const fingerFollow = secondaryMotion ? orbitWeight : 0;
 
   // ─── 1. HORIZONTAL CIRCULAR SCRUBBING ORBIT (PALM ON PALM) ────────────────
-  // Right hand moves in a vigorous circular orbit across the stationary receiving left palm:
+  // Both palms take part in the circle; the supporting hand yields in opposition.
   // Longitudinal stroke along Z axis: rU = 16mm
   // Lateral sweep across X axis: rV = 12mm
   const rU = 0.016 * orbitWeight * spreadBoost;
@@ -152,18 +175,19 @@ function evaluatePalmContactOrbit(
   // Small pressure variation along the contact normal
   const dn = 0.0008 * Math.cos(2 * theta) * orbitWeight + 0.0008 * orbitWeight;
 
-  // Right hand drives the full scrubbing orbit across the left palm:
+  // Split the fitted relative orbit 2:1 between the hands. The previous
+  // right=1 / left=-.2 split made the receiving hand look almost frozen.
   const rOff: [number, number, number] = [
-    rubPalmsLiveTuning.rightOffsetX + PALM_V_AXIS[0] * rV * c + PALM_U_AXIS[0] * rU * s + PALM_SEP_AXIS[0] * dn,
-    rubPalmsLiveTuning.rightOffsetY + PALM_V_AXIS[1] * rV * c + PALM_U_AXIS[1] * rU * s + PALM_SEP_AXIS[1] * dn,
-    rubPalmsLiveTuning.rightOffsetZ + PALM_V_AXIS[2] * rV * c + PALM_U_AXIS[2] * rU * s + PALM_SEP_AXIS[2] * dn,
+    rubPalmsLiveTuning.rightOffsetX + .8 * (PALM_V_AXIS[0] * rV * c + PALM_U_AXIS[0] * rU * s) + PALM_SEP_AXIS[0] * dn,
+    rubPalmsLiveTuning.rightOffsetY + .8 * (PALM_V_AXIS[1] * rV * c + PALM_U_AXIS[1] * rU * s) + PALM_SEP_AXIS[1] * dn,
+    rubPalmsLiveTuning.rightOffsetZ + .8 * (PALM_V_AXIS[2] * rV * c + PALM_U_AXIS[2] * rU * s) + PALM_SEP_AXIS[2] * dn,
   ];
 
-  // Compliant left palm provides 20% subtle supportive counter-yielding under right palm pressure:
+  // The same relative skin trajectory is retained: .8 - (-.4) = 1.2.
   const lOff: [number, number, number] = [
-    rubPalmsLiveTuning.leftOffsetX - PALM_V_AXIS[0] * .2 * rV * c - PALM_U_AXIS[0] * .2 * rU * s - PALM_SEP_AXIS[0] * dn * .5,
-    rubPalmsLiveTuning.leftOffsetY - PALM_V_AXIS[1] * .2 * rV * c - PALM_U_AXIS[1] * .2 * rU * s - PALM_SEP_AXIS[1] * dn * .5,
-    rubPalmsLiveTuning.leftOffsetZ - PALM_V_AXIS[2] * .2 * rV * c - PALM_U_AXIS[2] * .2 * rU * s - PALM_SEP_AXIS[2] * dn * .5,
+    rubPalmsLiveTuning.leftOffsetX - PALM_V_AXIS[0] * .4 * rV * c - PALM_U_AXIS[0] * .4 * rU * s - PALM_SEP_AXIS[0] * dn * .5,
+    rubPalmsLiveTuning.leftOffsetY - PALM_V_AXIS[1] * .4 * rV * c - PALM_U_AXIS[1] * .4 * rU * s - PALM_SEP_AXIS[1] * dn * .5,
+    rubPalmsLiveTuning.leftOffsetZ - PALM_V_AXIS[2] * .4 * rV * c - PALM_U_AXIS[2] * .4 * rU * s - PALM_SEP_AXIS[2] * dn * .5,
   ];
 
   // ─── 2. TANGENTIAL SCRUB ROTATION (SHEAR & PIVOT) ──────────────────────────
@@ -206,7 +230,7 @@ function evaluatePalmContactOrbit(
       jointCurls: [
         rubPalmsLiveTuning.leftThumbBaseCurl,
         rubPalmsLiveTuning.leftThumbMidCurl + Math.sin(theta - .35) * .6 * orbitWeight,
-        rubPalmsLiveTuning.leftThumbTipCurl + Math.sin(theta - .6) * .35 * orbitWeight,
+        rubPalmsLiveTuning.leftThumbTipCurl + Math.sin(theta - .6) * .35 * orbitWeight + Math.sin(theta - .95) * .2 * fingerFollow,
       ],
       jointSpreads: [
         rubPalmsLiveTuning.leftThumbBaseSpread,
@@ -254,7 +278,7 @@ function evaluatePalmContactOrbit(
       jointCurls: [
         rubPalmsLiveTuning.rightThumbBaseCurl,
         rubPalmsLiveTuning.rightThumbMidCurl + c * 1.0 * orbitWeight,
-        rubPalmsLiveTuning.rightThumbTipCurl,
+        rubPalmsLiveTuning.rightThumbTipCurl + Math.sin(theta - .8) * .6 * fingerFollow,
       ],
       jointSpreads: [
         rubPalmsLiveTuning.rightThumbBaseSpread,
@@ -299,14 +323,18 @@ function evaluatePalmContactOrbit(
       const finger = fingers[name];
       const bias = finger.distalBias ?? 1;
       const correction = PALM_FINGER_CURL_CORRECTIONS[side][name];
+      const digit = MOVING_FINGERS.indexOf(name);
+      const compliance = .35 * Math.sin(theta - digit * .45 - (side === "left" ? .35 : 0)) * fingerFollow;
       // Preserve the palm/knuckle shape, including the fifth-metacarpal lift
       // that keeps the sculpted pinky knuckles clear of the opposing palm.
       const metacarpal = name === "pinky" ? (side === "right" ? -6 : -3) : finger.curl * .02;
       finger.jointCurls = [
         metacarpal,
         finger.curl * .7 + correction[0],
-        finger.curl * .85 * bias + correction[1],
-        finger.curl * .55 * bias + correction[2],
+        // The middle joint yields and the tip compensates, so friction is
+        // visible without turning the flat fingers into raised hooks.
+        finger.curl * .85 * bias + correction[1] - compliance,
+        finger.curl * .55 * bias + correction[2] + compliance,
       ];
     }
   }
@@ -327,17 +355,24 @@ function evaluatePalmContactOrbit(
   };
 }
 
-function evaluateRubPalmsPose(progress: number): StagePoseEvaluation {
+function evaluateRubPalmsPose(progress: number, secondaryMotion = true): StagePoseEvaluation {
   const p = THREE.MathUtils.clamp(progress, 0, 1);
   const liveHintY = (rubPalmsLiveTuning.rightOffsetY + rubPalmsLiveTuning.leftOffsetY) * .5 + .015;
   // The dispenser return already joins the palms. Start rubbing in that same
   // contact pose. Keep its orbit and flat fingertips; increase the cadence,
   // varying the pace slightly while fading the stroke smoothly at both ends.
-  const rampIn = smooth01(p / .10);
-  const rampOut = smooth01((1 - p) / .08);
-  const theta = scrubPhase(p, 14);
-  const contact = evaluatePalmContactOrbit(theta, rampIn * rampOut);
-  return followContact({ ...contact, contactCenterHintOffset: [0, liveHintY, -.06] }, p, rampIn * rampOut);
+  const rampIn = smooth01(p / .07);
+  const rampOut = smooth01((1 - p) / .07);
+  // A circle has no stroke reversal: maintain angular flow instead of
+  // applying the acceleration pulse used for back-and-forth techniques.
+  const theta = scrubPhase(p, 14, 0);
+  const weight = rampIn * rampOut;
+  const contact = evaluatePalmContactOrbit(theta, weight, 1, secondaryMotion);
+  const pose = followContact({ ...contact, contactCenterHintOffset: [0, liveHintY, -.06] }, p, weight, theta);
+  pose.pairRotationDeg![0] += .9 * Math.sin(theta - .30) * weight;
+  pose.pairRotationDeg![1] += .7 * Math.cos(theta - .40) * weight;
+  pose.pairRotationDeg![2] += 1.2 * Math.sin(theta - .20) * weight;
+  return pose;
 }
 /**
  * Finger articulation tuning (degrees, relative to the calibrated rest pose).
@@ -360,6 +395,9 @@ function blendPair(a: StagePoseEvaluation, b: StagePoseEvaluation, t: number): S
     right: blendHandPose(a.right, b.right, t),
     left: blendHandPose(a.left, b.left, t),
     contactCenterHintOffset: lerpVec3Tuple(a.contactCenterHintOffset, b.contactCenterHintOffset, t),
+    pairRotationDeg: a.pairRotationDeg || b.pairRotationDeg
+      ? lerpVec3Tuple(a.pairRotationDeg ?? [0, 0, 0], b.pairRotationDeg ?? [0, 0, 0], t)
+      : undefined,
   };
 }
 
@@ -444,14 +482,14 @@ function backContact(leftOnTop: boolean, cycle = 0, weight = 0): StagePoseEvalua
   return { right, left, contactCenterHintOffset: [0, 0, -.12] };
 }
 
-function evaluateBacksPose(progress: number): StagePoseEvaluation {
+function evaluateBacksPose(progress: number, secondaryMotion = true): StagePoseEvaluation {
   const p = THREE.MathUtils.clamp(progress, 0, 1);
   if (p < .14) {
     const phase = p / .14;
     // Lift first, reorient while clear, then descend into already aligned
     // finger lanes. A single lateral arc swept the deep fingertips sideways
     // through the other hand near the end of the approach.
-    const t = smooth01((phase - .25) / .5);
+    const t = freeHandTravel((phase - .25) / .5);
     const pose = blendPair(evaluateRubPalmsPose(1), backContact(false), t);
     const lift = .20 * smooth01(phase / .25) * (1 - smooth01((phase - .75) / .25));
     pose.right.palmOffset[1] += .965926 * lift;
@@ -459,17 +497,18 @@ function evaluateBacksPose(progress: number): StagePoseEvaluation {
     const arc = Math.sin(Math.PI * t);
     pose.right.palmOffset[0] += .18 * arc;
     pose.left.palmOffset[0] -= .18 * arc;
-    freeFingerFollow(pose, phase * Math.PI * 2, arc * arc * (lift / .20) ** 2, 1.8);
+    if (secondaryMotion) freeFingerFollow(pose, phase * Math.PI * 2, arc * arc * (lift / .20) ** 2, 4);
     return pose;
   }
   if (p < .43) {
     const t = (p - .14) / .29;
     const weight = smooth01(t / .15) * smooth01((1 - t) / .15);
-    return followContact(backContact(false, scrubPhase(t, 6), weight), p, weight, BACK_NORMAL);
+    const phase = scrubPhase(t, 5);
+    return followContact(backContact(false, phase, weight), p, weight, phase);
   }
   if (p < .59) {
     const phase = (p - .43) / .16;
-    const t = smooth01((phase - .25) / .5);
+    const t = freeHandTravel((phase - .25) / .5);
     const pose = blendPair(backContact(false), backContact(true), t);
     // Withdraw the current fingers vertically before moving laterally. The
     // next upper hand stays lifted until its fingers line up with their gaps.
@@ -487,13 +526,14 @@ function evaluateBacksPose(progress: number): StagePoseEvaluation {
     const release = smooth01(arc);
     pose.right.fingers = lerpFingerTargets(pose.right.fingers, backFingers(false, false, 0), release);
     pose.left.fingers = lerpFingerTargets(pose.left.fingers, backFingers(false, true, 0), release);
-    freeFingerFollow(pose, phase * Math.PI * 2, arc * arc * (lift / .20) ** 2, 1.8);
+    if (secondaryMotion) freeFingerFollow(pose, phase * Math.PI * 2, arc * arc * (lift / .20) ** 2, 4);
     return pose;
   }
   if (p < 1) {
     const t = (p - .59) / .41;
     const weight = smooth01(t / .10) * smooth01((1 - t) / .10);
-    return followContact(backContact(true, scrubPhase(t, 8), weight), p, weight, BACK_NORMAL);
+    const phase = scrubPhase(t, 7);
+    return followContact(backContact(true, phase, weight), p, weight, phase);
   }
   return backContact(true);
 }
@@ -556,11 +596,11 @@ function interlaceContact(cycle = 0, weight = 0): StagePoseEvaluation {
   return { right, left, contactCenterHintOffset: [0, .01922765, -.06] };
 }
 
-function evaluateInterlacePose(progress: number): StagePoseEvaluation {
+function evaluateInterlacePose(progress: number, secondaryMotion = true): StagePoseEvaluation {
   const p = THREE.MathUtils.clamp(progress, 0, 1);
   if (p < .20) {
     const phase = p / .20;
-    const t = smooth01((phase - .22) / .42);
+    const t = freeHandTravel((phase - .22) / .42);
     const grip = .35 + .65 * smooth01((phase - .70) / .30);
     const entry = blendPair(INTERLACE_ENTRY_POSE, INTERLACE_ENTRY_POSE, 0);
     for (const side of ["right", "left"] as const) for (const name of ["index", "middle", "ring", "pinky"] as const) {
@@ -578,7 +618,7 @@ function evaluateInterlacePose(progress: number): StagePoseEvaluation {
     const arc = Math.sin(Math.PI * t);
     pose.right.palmOffset[0] += .34 * arc;
     pose.left.palmOffset[0] -= .34 * arc;
-    freeFingerFollow(pose, phase * Math.PI * 2, arc * arc * (lift / .28) ** 2, 1.8);
+    if (secondaryMotion) freeFingerFollow(pose, phase * Math.PI * 2, arc * arc * (lift / .28) ** 2, 4);
     return pose;
   }
   if (p < .28) return blendPair(INTERLACE_ENTRY_POSE, interlaceContact(), smooth01((p - .20) / .08));
@@ -587,7 +627,8 @@ function evaluateInterlacePose(progress: number): StagePoseEvaluation {
     const weight = smooth01(t / .10) * smooth01((1 - t) / .08);
     // Retiming the fitted joint/hand frames together keeps the narrow finger
     // contacts intact; independent finger noise would break this calibration.
-    return followContact(interlaceContact(scrubPhase(t, 13), weight), p, weight);
+    const phase = scrubPhase(t, 11);
+    return followContact(interlaceContact(phase, weight), p, weight, phase);
   }
   return interlaceContact();
 }
@@ -647,17 +688,12 @@ function fittedContact(kind: ContactTechnique, active: ContactSide, phase = 0, w
       const count = i === 0 ? 3 : 4;
       const curls: number[] = [], spreads: number[] = [], twists: number[] = [];
       // The preserved GLB has mirrored flexion axes and negative-Z abduction.
-      // Interpolate in the actual bone-delta frame. Baked hinge corrections can
-      // cross Euler +/-180: cubic angle interpolation would unfold an otherwise
-      // valid hook or drive it through the opposing palm between contact frames.
+      // Interpolate in the actual bone-delta frame with shared angular tangents.
+      // Quaternion interpolation preserves wrapped Euler hooks and avoids the
+      // angular velocity corners of independent key-to-key slerps.
       const curlSign = side === "right" ? 1 : -1, spreadSign = -1, rad = Math.PI / 180;
       for (let joint = 0; joint < count; joint++) {
-        const from = b[side].fingers[i]!, to = c[side].fingers[i]!;
-        contactRotationA.setFromEuler(contactRotationEuler.set(from[joint]! * rad * curlSign,
-          from[8 + joint]! * rad, from[4 + joint]! * rad * spreadSign, "XYZ"));
-        contactRotationB.setFromEuler(contactRotationEuler.set(to[joint]! * rad * curlSign,
-          to[8 + joint]! * rad, to[4 + joint]! * rad * spreadSign, "XYZ"));
-        contactRotationA.slerp(contactRotationB, t);
+        sampleContactRotation(clip, side, i === 0 ? joint + 1 : i * 4 + joint, index, t, contactRotationA);
         contactRotationEuler.setFromQuaternion(contactRotationA, "XYZ");
         curls.push(contactRotationEuler.x / rad / curlSign);
         spreads.push(contactRotationEuler.z / rad / spreadSign);
@@ -666,10 +702,8 @@ function fittedContact(kind: ContactTechnique, active: ContactSide, phase = 0, w
       return { curl: 0, spread: 0, jointCurls: curls, jointSpreads: spreads, jointTwists: twists };
     };
     const fingers = { thumb: finger(0), index: finger(1), middle: finger(2), ring: finger(3), pinky: finger(4) };
-    const rad = Math.PI / 180, from = b[side].root, to = c[side].root;
-    contactRotationA.setFromEuler(contactRotationEuler.set(from[3]! * rad, from[4]! * rad, from[5]! * rad, "ZXY"));
-    contactRotationB.setFromEuler(contactRotationEuler.set(to[3]! * rad, to[4]! * rad, to[5]! * rad, "ZXY"));
-    contactRotationA.slerp(contactRotationB, t);
+    const rad = Math.PI / 180;
+    sampleContactRotation(clip, side, 0, index, t, contactRotationA);
     contactRotationEuler.setFromQuaternion(contactRotationA, "ZXY");
     return {
       palmOffset: [root(0), root(1), root(2)],
@@ -692,7 +726,8 @@ const THUMB_CONTACT_AXES = {
   right: { pivot: new THREE.Vector3(...FITTED_THUMB_AXES.right.pivot), axis: new THREE.Vector3(...FITTED_THUMB_AXES.right.axis).normalize() },
   left: { pivot: new THREE.Vector3(...FITTED_THUMB_AXES.left.pivot), axis: new THREE.Vector3(...FITTED_THUMB_AXES.left.axis).normalize() },
 };
-function visibleContactMotion(kind: ContactTechnique, active: ContactSide, phase: number, weight: number): StagePoseEvaluation {
+function visibleContactMotion(kind: ContactTechnique, active: ContactSide, phase: number, weight: number,
+  secondaryMotion = true): StagePoseEvaluation {
   // Keep the fitted stroke and its finger compensation together. A fuller
   // range makes the rubbing readable while the receiving hand stays steady.
   const motionWeight = weight * (kind === "knuckles" ? 1 : kind === "thumbs" ? .4 : .9);
@@ -704,6 +739,32 @@ function visibleContactMotion(kind: ContactTechnique, active: ContactSide, phase
     f.pinky.jointSpreads = f.pinky.jointSpreads.map((s, i) => i === 1 ? s + 4 * w : s);
     f.ring.jointSpreads = f.ring.jointSpreads.map((s, i) => i === 1 ? s + 2 * w : s);
     f.thumb.jointCurls = f.thumb.jointCurls.map((c, i) => i === 1 ? c + 3 * w : c);
+  }
+  if (secondaryMotion && weight > 0) {
+    // Small pressure/release within the fitted grip: the PIP flexes while the
+    // DIP yields in the opposite direction, keeping the contact pad seated.
+    // The held thumb and the calibrated gripping middle-tip hinge stay exact.
+    for (const side of HAND_SIDES) {
+      const supporting = side !== active;
+      const fingers = pose[side].fingers;
+      for (let index = 0; index < MOVING_FINGERS.length; index++) {
+        if (kind === "thumbs" && !supporting && index < 2) continue;
+        const finger = fingers[MOVING_FINGERS[index]!];
+        const curls = finger.jointCurls;
+        if (!curls) continue;
+        const pressure = Math.sin(phase - index * .28 - (supporting ? .35 : 0)) * weight;
+        const amplitude = kind === "knuckles" ? .12 : supporting ? .18 : kind === "thumbs" ? .14 : .10;
+        finger.jointCurls = [curls[0]!, curls[1]!, curls[2]! + pressure * amplitude,
+          curls[3]! - pressure * amplitude * (2 / 3)];
+      }
+      if (kind !== "thumbs") {
+        const thumb = fingers.thumb, curls = thumb.jointCurls;
+        if (curls) {
+          const pressure = Math.sin(phase - .45 - (supporting ? .35 : 0)) * weight;
+          thumb.jointCurls = [curls[0]!, curls[1]! + pressure * .14, curls[2]! - pressure * .08];
+        }
+      }
+    }
   }
   return pose;
 }
@@ -774,8 +835,8 @@ function departContact(contact: StagePoseEvaluation, released: StagePoseEvaluati
   // Baked XYZ channels compensate imported hinge roll; a raw local-X angle
   // cannot reliably decide whether an anatomically posed finger is hooked.
   if (kind === "thumbs") {
-    const slide = smooth01(t / .6), opening = smooth01((t - .6) / .2);
-    const fingers = smooth01((t - .8) / .2);
+    const slide = smooth01(t / .6), opening = smooth01((t - .42) / .58);
+    const fingers = smooth01((t - .65) / .35);
     const pose = articulateBetween(contact, released, opening, active, fingers, fingers);
     // Loosen the seated middle/ring pads slightly before sliding off the thumb.
     // In reverse, this leaves room for the thumb tip to enter the clasp, then
@@ -785,15 +846,11 @@ function departContact(contact: StagePoseEvaluation, released: StagePoseEvaluati
       released[active].fingers, THREE.MathUtils.lerp(unclasp, 1, fingers), active);
     pose[active].fingers.middle = unclaspFingers.middle;
     pose[active].fingers.ring = unclaspFingers.ring;
-    const points = CONTACT_WITHDRAWAL[kind][active], lengths = [0];
-    for (let i = 1; i < points.length; i++) lengths.push(lengths[i - 1]! + Math.hypot(
-      ...points[i]!.map((v, axis) => v - points[i - 1]![axis]!),
-    ));
-    const distance = slide * lengths[3]!;
-    const segment = distance < lengths[1]! ? 0 : distance < lengths[2]! ? 1 : 2;
-    const local = (distance - lengths[segment]!) / (lengths[segment + 1]! - lengths[segment]!);
+    // All withdrawal waypoints lie on the verified thumb axis. Sample that
+    // same straight path directly, without allocating a distance table.
+    const end = CONTACT_WITHDRAWAL[kind][active][3];
     for (let axis = 0; axis < 3; axis++) pose[active].palmOffset[axis] +=
-      THREE.MathUtils.lerp(points[segment]![axis]!, points[segment + 1]![axis]!, local) * (1 - opening);
+      end[axis]! * slide * (1 - opening);
     return pose;
   }
   return articulateBetween(contact, released, smooth01(t / .75), active,
@@ -802,7 +859,8 @@ function departContact(contact: StagePoseEvaluation, released: StagePoseEvaluati
 
 /** Withdraw, open in free space, turn, then establish the next contact. */
 function contactTransfer(from: StagePoseEvaluation, fromKind: ContactTechnique, fromActive: ContactSide,
-  to: StagePoseEvaluation, toKind: ContactTechnique, toActive: ContactSide, progress: number): StagePoseEvaluation {
+  to: StagePoseEvaluation, toKind: ContactTechnique, toActive: ContactSide, progress: number,
+  secondaryMotion = true): StagePoseEvaluation {
   const exit = releasedContact(from, fromKind, fromActive), entry = releasedContact(to, toKind, toActive);
   if (progress < .28) {
     return departContact(from, exit, fromKind, fromActive, progress / .28);
@@ -811,9 +869,7 @@ function contactTransfer(from: StagePoseEvaluation, fromKind: ContactTechnique, 
     // Technique changes need a readable free-space turn as well as the
     // release. Give the hands a shallow opposing depth arc so the thumb grip
     // visibly clears before the fingertip cluster seats on the opposite palm.
-    const t = fromKind === toKind
-      ? smooth01((progress - .28) / .44)
-      : freeHandTravel((progress - .28) / .44);
+    const t = freeHandTravel((progress - .28) / .44);
     const pose = blendContactPair(exit, entry, t);
     const clearance = fromKind === toKind
       ? (toKind === "knuckles" ? -.15 : .15)
@@ -821,6 +877,7 @@ function contactTransfer(from: StagePoseEvaluation, fromKind: ContactTechnique, 
     const arc = clearance * Math.sin(Math.PI * t);
     pose.right.palmOffset[2] += arc;
     pose.left.palmOffset[2] -= arc;
+    if (secondaryMotion) freeFingerFollow(pose, t * Math.PI * 2, Math.sin(Math.PI * t) ** 2, 6);
     return pose;
   }
   const t = (progress - .72) / .28;
@@ -862,18 +919,8 @@ function releaseKnuckleContact(contact: StagePoseEvaluation, released: StagePose
   return pose;
 }
 
-function freeHandTravel(progress: number): number {
-  const t = THREE.MathUtils.clamp(progress, 0, 1), ramp = .14;
-  // Integrate a smooth velocity ramp, cruise, then decelerate. The free turn
-  // retains zero velocity/acceleration at its ends without a fast midpoint.
-  if (t > 1 - ramp) return 1 - freeHandTravel(1 - t);
-  if (t >= ramp) return (t - ramp * .5) / (1 - ramp);
-  const u = t / ramp;
-  return ramp * u * u * u * (1 - u * .5) / (1 - ramp);
-}
-
 function exchangeKnuckleContact(first: StagePoseEvaluation, second: StagePoseEvaluation,
-  progress: number): StagePoseEvaluation {
+  progress: number, secondaryMotion = true): StagePoseEvaluation {
   const exit = releasedContact(first, "knuckles", "right");
   const entry = releasedContact(second, "knuckles", "left");
   if (progress < .36) return releaseKnuckleContact(first, exit, progress / .36);
@@ -883,12 +930,13 @@ function exchangeKnuckleContact(first: StagePoseEvaluation, second: StagePoseEva
     const clearance = -.15 * Math.sin(Math.PI * t);
     pose.right.palmOffset[2] += clearance;
     pose.left.palmOffset[2] -= clearance;
+    if (secondaryMotion) freeFingerFollow(pose, t * Math.PI * 2, Math.sin(Math.PI * t) ** 2, 6);
     return pose;
   }
   return releaseKnuckleContact(second, entry, (1 - progress) / .36);
 }
 
-function enterKnuckleContact(contact: StagePoseEvaluation, progress: number): StagePoseEvaluation {
+function enterKnuckleContact(contact: StagePoseEvaluation, progress: number, secondaryMotion = true): StagePoseEvaluation {
   if (progress < .055) return releaseInterlacedFingers(progress / .055);
   const released = releaseInterlacedFingers(1);
   const approach = releasedContact(contact, "knuckles", "right");
@@ -900,6 +948,7 @@ function enterKnuckleContact(contact: StagePoseEvaluation, progress: number): St
     const arc = Math.sin(Math.PI * t) * .06;
     pose.right.palmOffset[2] += arc;
     pose.left.palmOffset[2] -= arc;
+    if (secondaryMotion) freeFingerFollow(pose, t * Math.PI * 2, Math.sin(Math.PI * t) ** 2, 6);
     return pose;
   }
   return releaseKnuckleContact(contact, approach, 1 - (progress - .16) / .10);
@@ -910,34 +959,34 @@ function enterKnuckleContact(contact: StagePoseEvaluation, progress: number): St
  * withdrawal clears the hooked tips, then the calibrated contact frames seat
  * the curled fingertips on the opposite palm while the fingers remain locked.
  */
-function evaluateLateContact(kind: ContactTechnique, progress: number): StagePoseEvaluation {
+function evaluateLateContact(kind: ContactTechnique, progress: number, secondaryMotion = true): StagePoseEvaluation {
   const first = fittedContact(kind, "right"), second = fittedContact(kind, "left");
   // Keep the fingertip contact seated early in its stage; the visible release
   // and free turn are authored inside this short entry window.
-  const entryEnd = kind === "knuckles" ? .26 : .12;
+  const entryEnd = kind === "knuckles" ? .26 : .17;
   const swapStart = kind === "knuckles" ? .48 : .43, swapEnd = kind === "knuckles" ? .76 : .59;
-  if (kind === "knuckles" && progress < entryEnd) return enterKnuckleContact(first, progress);
+  if (kind === "knuckles" && progress < entryEnd) return enterKnuckleContact(first, progress, secondaryMotion);
   if (progress < entryEnd) {
     const previous = fittedContact(kind === "thumbs" ? "knuckles" : "thumbs", "left");
     return contactTransfer(previous, kind === "tips" ? "thumbs" : "knuckles", "left",
-      first, kind, "right", progress / entryEnd);
+      first, kind, "right", progress / entryEnd, secondaryMotion);
   }
   if (progress >= swapStart && progress < swapEnd) {
     const t = (progress - swapStart) / (swapEnd - swapStart);
-    return kind === "knuckles" ? exchangeKnuckleContact(first, second, t)
-      : contactTransfer(first, kind, "right", second, kind, "left", t);
+    return kind === "knuckles" ? exchangeKnuckleContact(first, second, t, secondaryMotion)
+      : contactTransfer(first, kind, "right", second, kind, "left", t, secondaryMotion);
   }
   const active = progress < swapStart ? "right" : "left";
   const t = progress < swapStart ? (progress - entryEnd) / (swapStart - entryEnd) : (progress - swapEnd) / (1 - swapEnd);
   // Establish the fitted rub a little sooner, then settle gently before release.
   const weight = smooth01(t / .10) * smooth01((1 - t) / .14);
-  const turns = kind === "tips" ? active === "right" ? 5 : 6
+  const turns = kind === "tips" ? active === "right" ? 4 : 5
     : kind === "knuckles" ? active === "right" ? 3 : 4 : active === "right" ? 4 : 5;
   const phase = t * Math.PI * 2 * turns;
   // Slightly soften each back-and-forth reversal without changing the fitted
   // contact path or cycle count. Fingertip circles keep an even angular speed.
   const contactPhase = kind === "tips" ? phase : phase + .03 * Math.sin(2 * phase);
-  return visibleContactMotion(kind, active, contactPhase, weight);
+  return followContact(visibleContactMotion(kind, active, contactPhase, weight, secondaryMotion), progress, weight, contactPhase);
 }
 
 /**
@@ -950,10 +999,7 @@ function evaluateBaseStagePose(
   elapsed: number,
   anchors: HandPoseSceneAnchors,
 ): StagePoseEvaluation {
-  const breathe = Math.sin(elapsed * 2.4);
-  const rubFast = Math.sin(elapsed * 6.8);
-  const rubFastCos = Math.cos(elapsed * 6.8);
-  const rubMed = Math.sin(elapsed * 5.2);
+  const breathe = anchors.reducedMotion ? 0 : Math.sin(elapsed * 2.4);
 
   switch (stageId) {
     case "idle": {
@@ -964,13 +1010,13 @@ function evaluateBaseStagePose(
           palmOffset: [-0.012, -0.04 + breathe * 0.004, 0.11],
           palmEulerDeg: [12, -2, 8],
           wristEulerDeg: [breathe * 1.2, 0, breathe * 1.5],
-          fingers: buildFingerSet(IDLE_FINGER_CURL, 0.3, elapsed * 1.6, 1.5, -6, -2),
+          fingers: buildFingerSet(IDLE_FINGER_CURL, 0.3, elapsed * 1.6, anchors.reducedMotion ? 0 : 1.5, -6, -2),
         },
         left: {
           palmOffset: [-0.048, -0.04 + breathe * 0.004, 0.11],
           palmEulerDeg: [8, 0, -4],
           wristEulerDeg: [breathe * 1.2, 0, -breathe * 1.5],
-          fingers: buildFingerSet(IDLE_FINGER_CURL, 0.3, elapsed * 1.6 + 1.1, 1.5, -6, -2),
+          fingers: buildFingerSet(IDLE_FINGER_CURL, 0.3, elapsed * 1.6 + 1.1, anchors.reducedMotion ? 0 : 1.5, -6, -2),
         },
         contactCenterHintOffset: [-0.03, -0.04, 0.1],
       };
@@ -982,8 +1028,14 @@ function evaluateBaseStagePose(
       // under WaterSpawn [0, 2.383, -0.668]. Left palm cups UP (menampan 🫴) and right palm positions above it.
       // Water turns ON automatically at progress >= 0.85 when hands arrive right under the faucet.
       // Right hand moves smoothly toward the faucet; Left hand follows with an organic delay
-      const rEase = smooth01(progress / .82);
-      const lEase = smooth01((progress - .06) / .82);
+      const rEase = freeHandTravel(progress);
+      const lEase = freeHandTravel((progress - .025) / .975);
+      const rTurn = smooth01((progress - .02) / .86);
+      const lTurn = smooth01((progress - .06) / .90);
+      const rGrip = smooth01((progress - .10) / .90);
+      const lGrip = smooth01((progress - .16) / .84);
+      const rArc = Math.sin(Math.PI * rEase) ** 2;
+      const lArc = Math.sin(Math.PI * lEase) ** 2;
 
       const rIdleOff: [number, number, number] = [-0.012, -0.04, 0.11];
       const rWashingOff: [number, number, number] = [-0.016, 0.038, -0.060];
@@ -995,85 +1047,85 @@ function evaluateBaseStagePose(
       const lIdleEuler: [number, number, number] = [8, 0, -4];
       const lCupEuler: [number, number, number] = [10, -2, 46];
 
-      const unfurl = Math.sin(progress * Math.PI) * 4.0;
+      const unfurl = Math.sin(progress * Math.PI) ** 2 * 4.0;
 
       return {
         right: {
           palmOffset: [
-            THREE.MathUtils.lerp(rIdleOff[0], rWashingOff[0], rEase),
+            THREE.MathUtils.lerp(rIdleOff[0], rWashingOff[0], rEase) + .018 * rArc,
             THREE.MathUtils.lerp(rIdleOff[1], rWashingOff[1], rEase) + Math.sin(rEase * Math.PI) * .025,
             THREE.MathUtils.lerp(rIdleOff[2], rWashingOff[2], rEase),
           ],
           palmEulerDeg: [
-            THREE.MathUtils.lerp(rIdleEuler[0], rWashingEuler[0], rEase),
-            THREE.MathUtils.lerp(rIdleEuler[1], rWashingEuler[1], rEase),
-            THREE.MathUtils.lerp(rIdleEuler[2], rWashingEuler[2], rEase),
+            THREE.MathUtils.lerp(rIdleEuler[0], rWashingEuler[0], rTurn),
+            THREE.MathUtils.lerp(rIdleEuler[1], rWashingEuler[1], rTurn),
+            THREE.MathUtils.lerp(rIdleEuler[2], rWashingEuler[2], rTurn),
           ],
-          wristEulerDeg: [-unfurl * 0.25, 0, 0],
+          wristEulerDeg: [-3 * rArc, 1.4 * rArc, -1.8 * rArc],
           fingers: {
             thumb: {
-              curl: THREE.MathUtils.lerp(-6, -4, rEase),
+              curl: THREE.MathUtils.lerp(-6, -4, rGrip),
               spread: THREE.MathUtils.lerp(-2, -3, rEase),
               distalBias: 1.0,
             },
             index: {
-              curl: THREE.MathUtils.lerp(4, 12, rEase) + unfurl,
-              spread: THREE.MathUtils.lerp(0.2, 0.1, rEase),
+              curl: THREE.MathUtils.lerp(4, 12, rGrip) + unfurl * .85,
+              spread: THREE.MathUtils.lerp(0.2, 0.1, rEase) + 1.4 * rArc,
               distalBias: 1.0,
             },
             middle: {
-              curl: THREE.MathUtils.lerp(4, 13, rEase) + unfurl,
+              curl: THREE.MathUtils.lerp(4, 13, rGrip) + unfurl,
               spread: 0,
               distalBias: 1.0,
             },
             ring: {
-              curl: THREE.MathUtils.lerp(4, 13, rEase) + unfurl,
-              spread: THREE.MathUtils.lerp(-0.2, -0.1, rEase),
+              curl: THREE.MathUtils.lerp(4, 13, rGrip) + unfurl * 1.1,
+              spread: THREE.MathUtils.lerp(-0.2, -0.1, rEase) - .7 * rArc,
               distalBias: 1.0,
             },
             pinky: {
-              curl: THREE.MathUtils.lerp(4, 11, rEase) + unfurl,
-              spread: THREE.MathUtils.lerp(-0.4, -0.2, rEase),
+              curl: THREE.MathUtils.lerp(4, 11, rGrip) + unfurl * 1.2,
+              spread: THREE.MathUtils.lerp(-0.4, -0.2, rEase) - 1.4 * rArc,
               distalBias: 1.0,
             },
           },
         },
         left: {
           palmOffset: [
-            THREE.MathUtils.lerp(lIdleOff[0], lCupOff[0], lEase),
+            THREE.MathUtils.lerp(lIdleOff[0], lCupOff[0], lEase) - .014 * lArc,
             THREE.MathUtils.lerp(lIdleOff[1], lCupOff[1], lEase) + Math.sin(lEase * Math.PI) * .018,
             THREE.MathUtils.lerp(lIdleOff[2], lCupOff[2], lEase),
           ],
           palmEulerDeg: [
-            THREE.MathUtils.lerp(lIdleEuler[0], lCupEuler[0], lEase),
-            THREE.MathUtils.lerp(lIdleEuler[1], lCupEuler[1], lEase),
-            THREE.MathUtils.lerp(lIdleEuler[2], lCupEuler[2], lEase),
+            THREE.MathUtils.lerp(lIdleEuler[0], lCupEuler[0], lTurn),
+            THREE.MathUtils.lerp(lIdleEuler[1], lCupEuler[1], lTurn),
+            THREE.MathUtils.lerp(lIdleEuler[2], lCupEuler[2], lTurn),
           ],
-          wristEulerDeg: [0, 0, 0],
+          wristEulerDeg: [2.2 * lArc, -.9 * lArc, 1.4 * lArc],
           fingers: {
             thumb: {
-              curl: THREE.MathUtils.lerp(-6, -4, lEase),
+              curl: THREE.MathUtils.lerp(-6, -4, lGrip),
               spread: THREE.MathUtils.lerp(-2, -3, lEase),
               distalBias: 1.0,
             },
             index: {
-              curl: THREE.MathUtils.lerp(4, 12, lEase),
-              spread: THREE.MathUtils.lerp(0.3, 0.1, lEase),
+              curl: THREE.MathUtils.lerp(4, 12, lGrip) + 1.7 * lArc,
+              spread: THREE.MathUtils.lerp(0.3, 0.1, lEase) + 1.2 * lArc,
               distalBias: 1.0,
             },
             middle: {
-              curl: THREE.MathUtils.lerp(4, 13, lEase),
+              curl: THREE.MathUtils.lerp(4, 13, lGrip) + 2 * lArc,
               spread: 0,
               distalBias: 1.0,
             },
             ring: {
-              curl: THREE.MathUtils.lerp(4, 13, lEase),
-              spread: THREE.MathUtils.lerp(-0.2, -0.1, lEase),
+              curl: THREE.MathUtils.lerp(4, 13, lGrip) + 2.2 * lArc,
+              spread: THREE.MathUtils.lerp(-0.2, -0.1, lEase) - .6 * lArc,
               distalBias: 1.0,
             },
             pinky: {
-              curl: THREE.MathUtils.lerp(4, 11, lEase),
-              spread: THREE.MathUtils.lerp(-0.4, -0.2, lEase),
+              curl: THREE.MathUtils.lerp(4, 11, lGrip) + 2.4 * lArc,
+              spread: THREE.MathUtils.lerp(-0.4, -0.2, lEase) - 1.2 * lArc,
               distalBias: 1.0,
             },
           },
@@ -1086,10 +1138,10 @@ function evaluateBaseStagePose(
       // Stage 2 — Menampan Air & Basuh Tangan (cupping hands under faucet stream 🫴🤲 reference illustration):
       // Both hands cup together side-by-side to hold/basin water directly under WaterSpawn [0, 2.383, -0.668].
       // Right hand sits slightly higher, while Left hand sits comfortably lower (~5cm) in a natural layered
-      // cradle, with an organic animation delay to completely eliminate pinky collision and unnatural rigidity.
+      // cradle; the small phase lag and restrained independent flexion preserve its calibrated finger spacing.
       const wetWeight = smooth01(progress / .13) * smooth01((1 - progress) / .15);
-      // A slow rinse beneath the stream, without the brisk rubbing cadence.
-      const rWashTime = progress * Math.PI * 3;
+      // Roll through the stream with staggered cupping, keeping the water target in reach.
+      const rWashTime = progress * Math.PI * (anchors.finalRinse ? 5 : 6);
       const rSin = Math.sin(rWashTime) * wetWeight;
       const rCos = Math.cos(rWashTime) * wetWeight;
 
@@ -1107,6 +1159,9 @@ function evaluateBaseStagePose(
       const lBobY = lCos * 0.0025;
       const lSurgeZ = lCos * 0.006;
       const lCupBreath = lSin;
+      // Fingers close in sequence while cupping instead of flexing as one
+      // rigid mitten. Keep the established amplitude in this narrow cradle.
+      const cupLag = anchors.finalRinse ? 0 : 1;
 
       const rBaseOff = [-0.016, 0.038, -0.060];
       const lBaseOff = [-0.036, -0.012, -0.058];
@@ -1123,9 +1178,9 @@ function evaluateBaseStagePose(
           fingers: {
             thumb: { curl: -4 + rCupBreath * 0.2, spread: -3, distalBias: 1.0 },
             index: { curl: 12 + rCupBreath, spread: 0.1, distalBias: 1.0 },
-            middle: { curl: 13 + rCupBreath, spread: 0.0, distalBias: 1.0 },
-            ring: { curl: 13 + rCupBreath, spread: -0.1, distalBias: 1.0 },
-            pinky: { curl: 11 + rCupBreath, spread: -0.2, distalBias: 1.0 },
+            middle: { curl: 13 + Math.sin(rWashTime - .18 * cupLag) * wetWeight, spread: 0.0, distalBias: 1.0 },
+            ring: { curl: 13 + Math.sin(rWashTime - .36 * cupLag) * wetWeight, spread: -0.1, distalBias: 1.0 },
+            pinky: { curl: 11 + Math.sin(rWashTime - .54 * cupLag) * wetWeight, spread: -0.2, distalBias: 1.0 },
           },
         },
         left: {
@@ -1139,9 +1194,9 @@ function evaluateBaseStagePose(
           fingers: {
             thumb: { curl: -4 + lCupBreath * 0.2, spread: -3, distalBias: 1.0 },
             index: { curl: 12 + lCupBreath, spread: 0.1, distalBias: 1.0 },
-            middle: { curl: 13 + lCupBreath, spread: 0.0, distalBias: 1.0 },
-            ring: { curl: 13 + lCupBreath, spread: -0.1, distalBias: 1.0 },
-            pinky: { curl: 11 + lCupBreath, spread: -0.2, distalBias: 1.0 },
+            middle: { curl: 13 + Math.sin(lWashTime - .18 * cupLag) * wetWeight, spread: 0.0, distalBias: 1.0 },
+            ring: { curl: 13 + Math.sin(lWashTime - .36 * cupLag) * wetWeight, spread: -0.1, distalBias: 1.0 },
+            pinky: { curl: 11 + Math.sin(lWashTime - .54 * cupLag) * wetWeight, spread: -0.2, distalBias: 1.0 },
           },
         },
         contactCenterHintOffset: [rSwayX * 0.5, 0.013 + (rBobY + lBobY) * 0.5, -0.059 + (rSurgeZ + lSurgeZ) * 0.5],
@@ -1179,9 +1234,12 @@ function evaluateBaseStagePose(
     }
 
     case "dispenseSoap": {
+      // Use the canonical destination at completion: dividing the return
+      // window can otherwise leave a tiny quaternion round-trip residue.
+      if (progress >= 1) return evaluateRubPalmsPose(0);
       if (progress > .68) {
         const t = smooth01((progress - .68) / .32);
-        const from = evaluateStagePose("dispenseSoap", .68, elapsed, { ...anchors, pumpPressProgress: 0 });
+        const from = evaluateBaseStagePose("dispenseSoap", .68, elapsed, { ...anchors, pumpPressProgress: 0 });
         const pose = blendPair(from, evaluateRubPalmsPose(0), t);
         // Release the pump above the receiving hand and travel straight into
         // palm contact, without returning through the old washing/rest pose.
@@ -1349,27 +1407,27 @@ function evaluateBaseStagePose(
     }
 
     case "rubPalms": {
-      return evaluateRubPalmsPose(progress);
+      return evaluateRubPalmsPose(progress, !anchors.reducedMotion);
     }
 
     case "rubBacksOfHands": {
-      return evaluateBacksPose(progress);
+      return evaluateBacksPose(progress, !anchors.reducedMotion);
     }
 
     case "interlaceFingers": {
-      return evaluateInterlacePose(progress);
+      return evaluateInterlacePose(progress, !anchors.reducedMotion);
     }
 
     case "rubBacksOfFingers": {
-      return evaluateLateContact("knuckles", progress);
+      return evaluateLateContact("knuckles", progress, !anchors.reducedMotion);
     }
 
     case "rubThumbs": {
-      return evaluateLateContact("thumbs", progress);
+      return evaluateLateContact("thumbs", progress, !anchors.reducedMotion);
     }
 
     case "rubFingertips": {
-      return evaluateLateContact("tips", progress);
+      return evaluateLateContact("tips", progress, !anchors.reducedMotion);
     }
     case "rinseHands": {
       // Release the final fingertip contact into the preparation rinse pose
@@ -1378,7 +1436,7 @@ function evaluateBaseStagePose(
       const transitionWindow = 0.22;
       if (progress <= transitionWindow) {
         const from = evaluateStagePose("rubFingertips", 1, elapsed, anchors);
-        const to = evaluateStagePose("wetHands", 0, elapsed, anchors);
+        const to = evaluateStagePose("wetHands", 0, elapsed, { ...anchors, finalRinse: true });
         if (progress >= transitionWindow - 1e-9) return to;
         const blend = smooth01(progress / transitionWindow);
         if (blend <= 0) return from;
@@ -1386,7 +1444,7 @@ function evaluateBaseStagePose(
         return blendPair(from, to, blend);
       }
       const rinseProgress = (progress - transitionWindow) / (1 - transitionWindow);
-      return evaluateStagePose("wetHands", rinseProgress, elapsed, anchors);
+      return evaluateStagePose("wetHands", rinseProgress, elapsed, { ...anchors, finalRinse: true });
     }
 
     case "finish": {
@@ -1408,20 +1466,44 @@ export function evaluateStagePose(
 ): StagePoseEvaluation {
   const p = THREE.MathUtils.clamp(progress, 0, 1);
   const pose = evaluateBaseStagePose(stageId, p, elapsed, anchors);
+  if (anchors.reducedMotion) {
+    pose.pairRotationDeg = undefined;
+    return pose;
+  }
   if (stageId === "moveHandsToFaucet") {
     // Settle the free opening gesture before the hands converge under water.
-    const opening = Math.sin(Math.PI * p) ** 2 * (1 - smooth01((p - .18) / .14));
-    freeFingerFollow(pose, p * Math.PI * 2, opening, 2.4);
+    const opening = Math.sin(Math.PI * p) ** 2 * (1 - smooth01((p - .22) / .20));
+    freeFingerFollow(pose, p * Math.PI * 2, opening, 8);
   } else if (stageId === "wetHands") {
     const weight = smooth01(p / .13) * smooth01((1 - p) / .15);
-    freeFingerFollow(pose, p * Math.PI * 3 + .35, weight * .4, 1);
+    // The cupped fingers are close together. Let the pair roll through the
+    // stream, keeping independent finger/wrist follow-through restrained.
+    followContact(pose, p, weight);
+    freeFingerFollow(pose, p * Math.PI * (anchors.finalRinse ? 5 : 6) + .35, weight * .12, 1);
   } else if (stageId === "dispenseSoap") {
     // Keep pump contact exact. Flex only on the free reach/return arcs and
     // settle before joining the calibrated palm-rubbing pose.
     const reach = p < .28 ? p / .28 : -1;
     const returning = p > .68 && p < .94 ? (p - .68) / .26 : -1;
     const phase = reach >= 0 ? reach : returning;
-    if (phase >= 0) freeFingerFollow(pose, phase * Math.PI * 2, Math.sin(Math.PI * phase) ** 2, 2.2);
+    if (phase >= 0) freeFingerFollow(pose, phase * Math.PI * 2, Math.sin(Math.PI * phase) ** 2, 4.5);
+  }
+  // Carry momentum through the lift/open/turn phases as well as the rub. A
+  // shared transform keeps both hands moving without disturbing their grip.
+  // Pump contact stays anchored; finish/rinse inherit their source pose flow.
+  if (stageId === "moveHandsToFaucet" || stageId === "dispenseSoap"
+    || stageId === "rubPalms" || stageId === "rubBacksOfHands" || stageId === "interlaceFingers"
+    || stageId === "rubBacksOfFingers" || stageId === "rubThumbs" || stageId === "rubFingertips") {
+    let weight = smooth01(p / .08) * smooth01((1 - p) / .08);
+    if (stageId === "dispenseSoap") {
+      weight *= p < .28 ? Math.sin(Math.PI * p / .28) ** 2
+        : p > .68 ? Math.sin(Math.PI * (p - .68) / .32) ** 2 : 0;
+    }
+    const phase = p * Math.PI * 2;
+    const rotation = pose.pairRotationDeg ?? (pose.pairRotationDeg = [0, 0, 0]);
+    rotation[0] += 1.6 * Math.sin(phase - .3) * weight;
+    rotation[1] += 1.4 * Math.sin(phase + .6) * weight;
+    rotation[2] += 2.0 * Math.sin(phase + 1.1) * weight;
   }
   return pose;
 }
