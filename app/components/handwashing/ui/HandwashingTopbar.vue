@@ -1,11 +1,13 @@
 <script setup lang="ts">
 defineProps<{
   isTipsOpen: boolean
+  isTuningOpen: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'reset'): void
   (e: 'toggleTips'): void
+  (e: 'toggleTuning'): void
 }>()
 </script>
 
@@ -36,6 +38,21 @@ const emit = defineEmits<{
           <path d="M3 3v5h5" />
         </svg>
         <span class="hidden text-sm font-semibold sm:inline">Ulangi</span>
+      </button>
+
+      <button
+        type="button"
+        class="glass-btn h-10 gap-1.5 px-3 sm:px-3.5"
+        :class="isTuningOpen ? '!border-[#00A99D] !bg-[#00A99D] !text-white' : 'text-slate-700'"
+        :aria-pressed="isTuningOpen"
+        title="Buka alat pengatur posisi jari langkah ke-5"
+        @click="emit('toggleTuning')"
+      >
+        <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 20h9" />
+          <path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z" />
+        </svg>
+        <span class="text-sm font-semibold">Atur Pose 5</span>
       </button>
 
       <button

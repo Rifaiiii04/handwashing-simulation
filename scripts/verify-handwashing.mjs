@@ -281,7 +281,7 @@ for (const stage of ['wetHands', 'rinseHands']) {
 }
 for (const stage of HANDWASHING_STAGES) {
   for (let i = 0; i <= 40; i++) {
-    apply(stage.id, i / 40);
+    const evaluation = apply(stage.id, i / 40);
     for (const hand of [rig.right, rig.left]) {
       for (const bone of [hand.armature, ...hand.skeleton.bones]) {
         assert(bone.matrixWorld.elements.every(Number.isFinite), `${stage.id}: finite skeletal transforms`);
@@ -297,7 +297,9 @@ for (const stage of HANDWASHING_STAGES) {
     }
     if (stage.id === 'rubBacksOfHands' && ((i / 40 >= 0.18 && i / 40 <= 0.40) || (i / 40 >= 0.63 && i / 40 <= 0.90))) {
       assert(rig.right.currentPalmNormal.dot(rig.left.currentPalmNormal) > 0.97, 'both palms face the same way during dorsum rubbing');
-      assert(rig.right.currentPalmNormal.y < -0.9 && rig.left.currentPalmNormal.y < -0.9);
+      const down = new THREE.Vector3(0, -1, 0).applyQuaternion(getPairRotation(evaluation));
+      assert(rig.right.currentPalmNormal.dot(down) > 0.9 && rig.left.currentPalmNormal.dot(down) > 0.9,
+        'the working palm faces the dorsum in the tilted grip frame');
     }
   }
 }
@@ -703,7 +705,7 @@ assert(Math.abs(rig.right.currentPalmWorld.x - rig.left.currentPalmWorld.x) > 0.
     let worst = null;
     let comparisons = 0;
     let maxWidthRatio = 0, maxBend = 0, minLaneMargin = Infinity, maxTipPlaneGap = 0;
-    const strokeRange = { upper: [Infinity, -Infinity], lower: [Infinity, -Infinity] };
+    const strokeRange = { upper: [Infinity, -Infinity], lower: [Infinity, -Infinity], relative: [Infinity, -Infinity] };
     for (let sample = 0; sample <= 100; sample++) {
       const progress = start + (end - start) * sample / 100;
       const evaluation = apply('rubBacksOfHands', progress);
@@ -756,12 +758,11 @@ assert(Math.abs(rig.right.currentPalmWorld.x - rig.left.currentPalmWorld.x) > 0.
           }
         }
       }
-      const target = evaluateStagePose('rubBacksOfHands', progress, progress * 12, anchors);
-      for (const [role, side] of [['upper', upperSide], ['lower', lowerSide]]) {
-        const offset = target[side].palmOffset;
-        const longitudinal = offset[1] * .258819 - offset[2] * .965926;
-        strokeRange[role][0] = Math.min(strokeRange[role][0], longitudinal);
-        strokeRange[role][1] = Math.max(strokeRange[role][1], longitudinal);
+      const longitudinal = side => new THREE.Vector3(...evaluation[side].palmOffset).dot(forward);
+      const upper = longitudinal(upperSide), lower = longitudinal(lowerSide);
+      for (const [role, travel] of Object.entries({ upper, lower, relative: upper - lower })) {
+        strokeRange[role][0] = Math.min(strokeRange[role][0], travel);
+        strokeRange[role][1] = Math.max(strokeRange[role][1], travel);
       }
       for (let rightFinger = 0; rightFinger < 4; rightFinger++) {
         for (let leftFinger = 0; leftFinger < 4; leftFinger++) {
@@ -787,7 +788,9 @@ assert(Math.abs(rig.right.currentPalmWorld.x - rig.left.currentPalmWorld.x) > 0.
     console.log(`MEASURE: interlaced distal-joint lane margin ${(minLaneMargin * 1000).toFixed(2)} scene mm; maximum fingertip distance from the lower finger plane ${(maxTipPlaneGap * 1000).toFixed(2)} scene mm.`);
     assert(maxBend > THREE.MathUtils.degToRad(.5), 'dorsal rubbing includes gentle phalanx flexion instead of rigid fingers');
     assert(strokeRange.upper[1] - strokeRange.upper[0] > .06, 'scrubbing has visible longitudinal travel');
-    assert(strokeRange.lower[1] - strokeRange.lower[0] < .006, 'supporting hand stays steady during scrubbing');
+    assert(strokeRange.lower[1] - strokeRange.lower[0] > .012, 'the supporting arm participates in the reach');
+    const relativeTravel = strokeRange.relative[1] - strokeRange.relative[0];
+    assert(relativeTravel > .072 && relativeTravel < .086, 'the hands scrub past each other through a controlled stroke');
     capsuleWindows.push({ start, end, minimum });
   }
   for (const { start, end, minimum } of capsuleWindows) assert(minimum >= -0.001, `dorsum window ${start}..${end}: estimated finger capsules must not overlap by more than 1 scene mm`);

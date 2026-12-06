@@ -156,6 +156,7 @@ export class HandwashingSequenceController {
         this.debug.enabled ? this.debugStages[currentStage.id] : undefined,
       );
     }
+    this.handAnimator.updateForearms();
     return true;
   }
 
@@ -326,6 +327,7 @@ export class HandwashingSequenceController {
       this.debug.enabled ? this.debugStages[this.state.stageId] : undefined,
     );
 
+    this.handAnimator.updateForearms();
     this.callbacks.onReset?.();
   }
 
@@ -552,6 +554,7 @@ export class HandwashingSequenceController {
     const safeDelta = Number.isFinite(delta) ? Math.min(Math.max(delta, 0), 0.05) : 0;
     if (!this.state.isPlaying || safeDelta <= 1 / 120) {
       this.advanceStep(safeDelta);
+      this.handAnimator.updateForearms();
       return;
     }
 
@@ -568,6 +571,7 @@ export class HandwashingSequenceController {
       integrated += stepDelta;
       if (!this.state.isPlaying || this.stageIntroHeld) break;
     }
+    this.handAnimator.updateForearms();
   }
 
   private advanceStep(safeDelta: number): void {

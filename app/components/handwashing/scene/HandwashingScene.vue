@@ -11,6 +11,8 @@ defineProps<{
   /** Loaded GLB scene (sink, faucet, hands). */
   modelScene?: THREE.Object3D
   controller: HandwashingSequenceController
+  orbitEnabled?: boolean
+  orbitReset?: { mode: 'studio' | 'hands'; seq: number }
 }>()
 
 const CLEAR_COLOR = '#cbd9d8'
@@ -19,7 +21,7 @@ const cameraView = ref<HandwashingCameraView>('front')
 
 <template>
   <TresCanvas :clear-color="CLEAR_COLOR">
-    <HandwashingCamera :view="cameraView" />
+    <HandwashingCamera :view="cameraView" :orbit-enabled="orbitEnabled" :orbit-reset="orbitReset" />
 
     <!-- Studio lighting. The warm key light must stay first: the cel shaders read directionalLights[0]. -->
     <TresDirectionalLight :position="[4.2, 5.0, 2.6]" :intensity="1.55" color="#FFF2E4" />
@@ -30,5 +32,5 @@ const cameraView = ref<HandwashingCameraView>('front')
     <primitive v-if="modelScene" :object="modelScene" />
     <WaterSystem :controller="controller" />
   </TresCanvas>
-  <HandwashingCameraControls :view="cameraView" @change-view="cameraView = $event" />
+  <HandwashingCameraControls v-if="!orbitEnabled" :view="cameraView" @change-view="cameraView = $event" />
 </template>

@@ -1,13 +1,19 @@
 <script setup lang="ts">
-import { onMounted, watch } from 'vue'
+import { onMounted, onUnmounted, watch } from 'vue'
 import { useLoop, useTres } from '@tresjs/core'
 import { MathUtils, PerspectiveCamera, Spherical, Vector3 } from 'three'
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { HANDWASHING_CAMERA_VIEWS, type HandwashingCameraView } from '~/lib/handwashing/config/handwashingCameraViews'
 
-const props = defineProps<{ view: HandwashingCameraView }>()
+const props = defineProps<{
+  view: HandwashingCameraView
+  orbitEnabled?: boolean
+  orbitReset?: { mode: 'studio' | 'hands'; seq: number }
+}>()
 const lens = new PerspectiveCamera(45)
-const { sizes } = useTres()
+const { sizes, renderer } = useTres()
 const { onBeforeRender } = useLoop()
+let orbitControls: OrbitControls | null = null
 const motionPreference = typeof window !== 'undefined'
   ? window.matchMedia('(prefers-reduced-motion: reduce)')
   : null
@@ -66,13 +72,105 @@ function applyView() {
   lens.setViewOffset(width, height, 0, shiftUp, width, height)
 }
 
+function ensureOrbitControls() {
+  if (orbitControls) return orbitControls
+  const domElement = renderer?.domElement
+  if (!domElement) return null
+  orbitControls = new OrbitControls(lens, domElement)
+  orbitControls.enableDamping = true
+  orbitControls.dampingFactor = 0.08
+  orbitControls.enablePan = true
+  orbitControls.screenSpacePanning = true
+  orbitControls.minDistance = 0.25
+  orbitControls.maxDistance = 6.0
+  orbitControls.minPolarAngle = 0.05
+  orbitControls.maxPolarAngle = Math.PI - 0.05
+  orbitControls.enabled = false
+  return orbitControls
+}
+
+function syncOrbitAspect() {
+  const width = sizes.width.value
+  const height = sizes.height.value
+  if (width > 0 && height > 0) {
+    lens.aspect = width / height
+    lens.updateProjectionMatrix()
+  }
+}
+
+function syncOrbitMode(enabled: boolean) {
+  if (enabled) {
+    velocity = 0
+    const currentZoom = Math.max(0.01, lens.zoom)
+    if (currentZoom !== 1) {
+      const scaledOffset = lens.position.clone().sub(focus).divideScalar(currentZoom)
+      lens.position.copy(focus).add(scaledOffset)
+      lens.zoom = 1
+    }
+    lens.clearViewOffset()
+    syncOrbitAspect()
+    const controls = ensureOrbitControls()
+    if (controls) {
+      controls.target.copy(focus)
+      controls.enabled = true
+      controls.update()
+    }
+    return
+  }
+  if (orbitControls) {
+    orbitControls.enabled = false
+  }
+  applyView()
+}
+
+function applyOrbitPreset(mode: 'studio' | 'hands') {
+  const controls = ensureOrbitControls()
+  if (mode === 'hands') {
+    focus.set(0.02, 1.9, -0.35)
+    lens.position.set(0.4, 2.45, 0.72)
+  } else {
+    focus.copy(front.focus)
+    lens.position.setFromSpherical(front.spherical).add(front.focus)
+  }
+  lens.zoom = 1
+  lens.clearViewOffset()
+  syncOrbitAspect()
+  lens.lookAt(focus)
+  if (controls) {
+    controls.target.copy(focus)
+    controls.update()
+  }
+}
+
 // Tres initializes a camera's transform when it attaches the primitive.
-onMounted(applyView)
-watch([sizes.width, sizes.height], applyView, { flush: 'post' })
+onMounted(() => {
+  applyView()
+  if (props.orbitEnabled) syncOrbitMode(true)
+})
+watch([sizes.width, sizes.height], () => {
+  if (props.orbitEnabled) syncOrbitAspect()
+  else applyView()
+}, { flush: 'post' })
+watch(() => props.orbitEnabled, (enabled) => {
+  syncOrbitMode(Boolean(enabled))
+}, { flush: 'post' })
+watch(() => props.orbitReset?.seq, () => {
+  if (props.orbitEnabled && props.orbitReset) {
+    applyOrbitPreset(props.orbitReset.mode)
+  }
+})
+onUnmounted(() => {
+  orbitControls?.dispose()
+  orbitControls = null
+})
 
 // A critically damped spring preserves both position and speed when a click reverses direction.
 const response = 9.5
 onBeforeRender(({ delta }) => {
+  if (props.orbitEnabled) {
+    orbitControls?.update()
+    return
+  }
   const goal = pathStops[props.view]
   if (travel === goal && velocity === 0) return
   if (motionPreference?.matches) {

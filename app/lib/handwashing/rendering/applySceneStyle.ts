@@ -21,6 +21,7 @@ const NODE = {
  * geometry, cel-shaded materials and two-tone hand skin.
  */
 export function applyNeoBrutalistStyle(scene: THREE.Object3D): void {
+  const skin = createNeoBrutalistHandMaterial()
   scene.traverse((child) => {
     if ((child as THREE.Mesh).isMesh && child.name.toLowerCase() === NODE.sink) {
       const mesh = child as THREE.Mesh
@@ -30,15 +31,14 @@ export function applyNeoBrutalistStyle(scene: THREE.Object3D): void {
     if (child.name === NODE.sinkWater) {
       child.visible = true
     }
-    if (child.name === NODE.rightHand) {
+    if (child.name === NODE.rightHand || child.name === NODE.leftHand) {
       const mesh = child as THREE.SkinnedMesh
-      applyHandTwoToneColors(mesh, true)
-      mesh.material = createNeoBrutalistHandMaterial()
+      applyHandTwoToneColors(mesh, child.name === NODE.rightHand)
+      mesh.material = skin
     }
-    if (child.name === NODE.leftHand) {
-      const mesh = child as THREE.SkinnedMesh
-      applyHandTwoToneColors(mesh, false)
-      mesh.material = createNeoBrutalistHandMaterial()
+    if (child.name === 'RightForearm' || child.name === 'LeftForearm') {
+      const mesh = child as THREE.Mesh
+      mesh.material = skin
     }
     if (child.name === NODE.rightNail || child.name === NODE.leftNail) {
       const mesh = child as THREE.SkinnedMesh

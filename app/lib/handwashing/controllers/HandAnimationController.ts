@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { bindForearm, type ForearmSkin } from "../rig/forearmSkin";
 import {
   discoverAndMapHandPairRig,
   FINGER_NAMES,
@@ -38,6 +39,8 @@ function belongsToScene(object: THREE.Object3D, scene: THREE.Object3D): boolean 
 export class HandAnimationController {
   private rig: MappedHandPairRig | null = null;
   private boundScene: THREE.Object3D | null = null;
+  private forearms: ForearmSkin[] = [];
+  private forearmsDirty = false;
 
   bindScene(scene: THREE.Object3D | null | undefined, enableDiagnostics = false): boolean {
     if (!scene) return false;
@@ -56,8 +59,14 @@ export class HandAnimationController {
     const mapped = discoverAndMapHandPairRig(scene, enableDiagnostics);
     if (!mapped) return false;
 
+    this.releaseForearms();
     this.rig = mapped;
     this.boundScene = scene;
+    const right = bindForearm(mapped.right);
+    const left = bindForearm(mapped.left);
+    if (right) this.forearms.push(right);
+    if (left) this.forearms.push(left);
+    this.forearmsDirty = true;
     return true;
   }
 
@@ -74,6 +83,7 @@ export class HandAnimationController {
    */
   resetToRestPose(): void {
     if (!this.rig) return;
+    this.forearmsDirty = true;
 
     for (const hand of [this.rig.right, this.rig.left]) {
       hand.armature.position.copy(hand.restPosition);
@@ -122,6 +132,7 @@ export class HandAnimationController {
     debug?: DebugStageOverride,
   ): void {
     if (!this.rig) return;
+    this.forearmsDirty = true;
 
     const clampedDelta = Math.min(Math.max(delta, 0), 0.05);
     const poseAlpha = clampedDelta > 0 ? 1 - Math.exp(-poseLambda * clampedDelta) : 1;
@@ -343,8 +354,21 @@ export class HandAnimationController {
     joint.targetQuaternion.multiply(scratchDeltaQuat).normalize();
   }
 
+  /** Deform once after all skeletal substeps for the displayed frame have finished. */
+  updateForearms(): void {
+    if (!this.forearmsDirty) return;
+    for (const forearm of this.forearms) forearm.update();
+    this.forearmsDirty = false;
+  }
+
+  private releaseForearms(): void {
+    for (const forearm of this.forearms) forearm.dispose();
+    this.forearms = [];
+  }
+
   dispose(): void {
     this.resetToRestPose();
+    this.releaseForearms();
     this.rig = null;
     this.boundScene = null;
   }

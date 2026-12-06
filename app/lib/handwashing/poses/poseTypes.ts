@@ -42,7 +42,7 @@ export interface HandPoseTarget {
 export interface StagePoseEvaluation {
   right: HandPoseTarget;
   left: HandPoseTarget;
-  /** Shared world XYZ rotation about the pair's palm midpoint, preserving fitted contact. */
+  /** World XYZ rotation about the palm midpoint for grip placement and optional follow-through. */
   pairRotationDeg?: [number, number, number];
   /** World-space hint offset for the active contact midpoint. */
   contactCenterHintOffset: [number, number, number];
@@ -53,6 +53,4 @@ export interface HandPoseSceneAnchors {
   readonly pumpPressProgress: number;
   /** Suppress secondary gestures while retaining the demonstrated technique. */
   readonly reducedMotion?: boolean;
-  /** Keep the final rinse's original cupping rhythm when it reuses wetHands. */
-  readonly finalRinse?: boolean;
 }

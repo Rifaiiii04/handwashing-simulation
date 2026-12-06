@@ -238,9 +238,14 @@ for (const stage of HANDWASHING_STAGES) {
   assert.equal(controller.reducedMotion, true);
   assert.equal(controller.state.stageProgress, .37, 'motion preference does not advance or reset the timeline');
   const reduced = snapshot();
-  const reducedPose = evaluateStagePose(stage.id, .37, stage.duration * .37, { ...anchors, reducedMotion: true });
-  assert(!reducedPose.pairRotationDeg || reducedPose.pairRotationDeg.every(value => value === 0),
-    `${stage.id}: reduced motion removes decorative pair rotation`);
+  // A static tilt places the grip between the participant's elbows. Reduced
+  // motion should keep that alignment and remove the rocking during a stroke.
+  const reducedRotation = p => evaluateStagePose(stage.id, p, stage.duration * p,
+    { ...anchors, reducedMotion: true }).pairRotationDeg ?? [0, 0, 0];
+  if (stage.id.startsWith('rub') || stage.id === 'interlaceFingers') {
+    assert.deepEqual(reducedRotation(.38), reducedRotation(.39),
+      `${stage.id}: the seated grip has no decorative rocking in reduced motion`);
+  }
   controller.update(120);
   assertSamePose(reduced, snapshot(), `${stage.id}: reduced motion pause remains stable`);
   const essential = auditWindow(stage, .2, .85);
@@ -297,15 +302,17 @@ for (const stage of HANDWASHING_STAGES) {
     for (let side = 0; side < 2; side++) {
       const speed = angularVelocity(previous[side].wrist, current[side].wrist, seconds).length() * degrees;
       peakWristSpeed = Math.max(peakWristSpeed, speed);
-      peakPalmSpeed = Math.max(peakPalmSpeed, previous[side].palm.distanceTo(current[side].palm) / seconds);
-      hold[side] = speed < .25 ? hold[side] + seconds : 0;
+      const palmSpeed = previous[side].palm.distanceTo(current[side].palm) / seconds;
+      peakPalmSpeed = Math.max(peakPalmSpeed, palmSpeed);
+      // A steady wrist travelling along the other hand is an active rub.
+      hold[side] = speed < .25 && palmSpeed < .001 ? hold[side] + seconds : 0;
       longestHold[side] = Math.max(longestHold[side], hold[side]);
     }
     previous = current;
   }
   if (stage.id !== 'dispenseSoap') {
     assert(Math.max(...longestHold) < .12,
-      `${stage.id}: neither wrist freezes between moving poses (${Math.max(...longestHold)} seconds)`);
+      `${stage.id}: neither hand freezes between moving poses (${Math.max(...longestHold)} seconds)`);
   }
   // 450 deg/s bounds a free turn to 7.5 degrees per nominal 60 Hz frame.
   // This catches the old freeze-then-rush transition without slowing rubbing.
@@ -313,7 +320,7 @@ for (const stage of HANDWASHING_STAGES) {
   if (stage.id === 'rubThumbs' || stage.id === 'rubFingertips') {
     assert(peakPalmSpeed < 4, `${stage.id}: release is not compressed into a sudden palm jump (${peakPalmSpeed})`);
   }
-  console.log(`PACING: ${stage.id}; longest wrist hold ${(Math.max(...longestHold) * 1000).toFixed(1)} ms; peak wrist ${peakWristSpeed.toFixed(1)} deg/s; peak palm ${peakPalmSpeed.toFixed(3)} scene units/s.`);
+  console.log(`PACING: ${stage.id}; longest hand hold ${(Math.max(...longestHold) * 1000).toFixed(1)} ms; peak wrist ${peakWristSpeed.toFixed(1)} deg/s; peak palm ${peakPalmSpeed.toFixed(3)} scene units/s.`);
 }
 
 // Check actual rig joints at cyclic fingertip key boundaries. Position and
